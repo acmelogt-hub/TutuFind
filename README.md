@@ -117,6 +117,8 @@ acento = #3FA7C4
 
 Con `modo = Según la hora`, estas líneas eligen cuáles y cuándo: `tema.dia = Tinta`, `tema.noche = Noche`, `tema.horario = 7-20`.
 
+**Plantillas.** Hay 45 listas para usar, y 14 cambian solas mientras navegás: [verlas](plantillas/).
+
 **Marcadores de otro navegador.** Exportalos a un archivo HTML y, en Marcadores, usá «Traer de otro navegador» o soltá el archivo en la ventana.
 
 ## Tus datos
