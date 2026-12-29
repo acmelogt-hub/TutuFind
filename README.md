@@ -135,3 +135,10 @@ El resto de los límites, la seguridad, lo demostrado y las pruebas están en [D
 ## Licencia
 
 GPL-3.0 o posterior, © 2026 Oliverio. Las letras y QuickJS-ng tienen las suyas, en `LICENCIAS.txt`.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/firma-oscura.png">
+    <img src=".github/firma-clara.png" width="240" alt="Firma del autor">
+  </picture>
+</p>
