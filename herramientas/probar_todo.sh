@@ -31,6 +31,7 @@ resumen() {
         echo "FALLA $nombre: salió con código $codigo"
     fi
     echo "$nombre: $ok ok, $fallas fallas, $segundos segundos"
+    grep '^AVISO' "$work/$nombre.txt" | sed "s/^/  /" || true
     grep '^FALLA' "$work/$nombre.txt" | sed "s/^/  $nombre: /" || true
     fallas_total=$((fallas_total + fallas))
 }
@@ -38,7 +39,14 @@ resumen() {
 # En tres tandas parejas: cada una espera a la anterior, para no cargar la PC ni falsear los tiempos
 prueba probar.sh sh "$root/herramientas/probar.sh" &
 prueba probar_ventana python3 -I "$root/herramientas/probar_ventana.py" &
-prueba probar_webkit python3 -I "$root/herramientas/probar_webkit.py" &
+# Sin WebKit no hay bin/tutufind-webkit que probar: se saltea. Con WebKit instalado, se prueba igual.
+if [ -x "${WEBKIT:-$root/bin/tutufind-webkit}" ] || pkg-config --exists wpe-webkit-2.0 wpe-platform-2.0 2>/dev/null; then
+    prueba probar_webkit python3 -I "$root/herramientas/probar_webkit.py" &
+else
+    echo "AVISO: probar_webkit salteada: falta WebKit (wpe-webkit-2.0 y wpe-platform-2.0)" > "$work/probar_webkit.txt"
+    echo 0 > "$work/probar_webkit.codigo"
+    echo 0 > "$work/probar_webkit.segundos"
+fi
 wait
 prueba probar_union python3 -I "$root/herramientas/probar_union.py" &
 prueba probar_red python3 -I "$root/herramientas/probar_red.py" &
