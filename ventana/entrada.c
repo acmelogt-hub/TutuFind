@@ -208,7 +208,7 @@ static void aceptar(void) {
         char *limpio = recortar(v);
         if (vale_propio(a, limpio)) { soltar_ed(); guardar_ajuste(AJ[a].clave, limpio); }
         else copiar(aviso, sizeof aviso, a == ROJO ? "Va un color como #C0143C." : a == NUEVA ? "Va una dirección como ejemplo.com." : a == FRASE ? "Va una frase de hasta 80 letras." : a == SIGNOS ? "Van de 3 a 11 signos, sin espacios, del más vacío al más lleno." :
-            a == MODO ? "No pude leer ese tema: van fondo, tinta, gris y acento, como #C0143C. Está explicado en LEEME.md." : "No encuentro ese archivo: va la ruta entera, como /home/…");
+            a == MODO ? "No pude leer ese tema: van fondo, tinta, gris y acento, como #C0143C. Está explicado en README.md." : "No encuentro ese archivo: va la ruta entera, como /home/…");
         return;
     }
     ir_o_buscar(ed.s);

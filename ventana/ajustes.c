@@ -167,8 +167,8 @@ static void crear_config(void) {
         "buscar.w = https://es.wikipedia.org/w/index.php?search=\nbuscar.yt = https://www.youtube.com/results?search_query=\n"
         "\n# Accesos del inicio: «Nombre > dirección», separados por comas. Hasta 8.\n#inicio.accesos = Wikipedia > es.wikipedia.org\n"
         "\n# Con el tema «Según la hora»: cuál de día, cuál de noche, y de qué hora a qué hora es de día.\ntema.dia = Tinta\ntema.noche = Noche\ntema.horario = 8-20\n"
-        "\n# Un tema propio es un archivo en temas/, al lado de este: ver LEEME.md.\n"
-        "\n# Teclas: «tecla.ORDEN = Ctrl+Mayús+T», o «ninguna». Las órdenes están en LEEME.md.\n#tecla.buscar = Ctrl+F\n", BUSCADOR, SITIOS);
+        "\n# Un tema propio es un archivo en temas/, al lado de este: ver README.md.\n"
+        "\n# Teclas: «tecla.ORDEN = Ctrl+Mayús+T», o «ninguna». Las órdenes están en README.md.\n#tecla.buscar = Ctrl+F\n", BUSCADOR, SITIOS);
     escribir_archivo(config, b);
 }
 

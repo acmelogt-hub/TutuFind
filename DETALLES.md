@@ -1,6 +1,6 @@
 # TutuFind por dentro
 
-Cómo está hecho, qué está demostrado y qué no. Para instalarlo y usarlo, ver `LEEME.md`.
+Cómo está hecho, qué está demostrado y qué no. Para instalarlo y usarlo, ver `README.md`.
 
 ## El archivo de configuración
 
