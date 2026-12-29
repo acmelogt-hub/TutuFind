@@ -1,0 +1,39 @@
+-- What `layout::lay_out` promises of its items: no text has a control byte, so on the way to the window no text of the
+-- page can start a line of its own, and each sheet, link, image and form has an `http` or `https` URL with no quote or space.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.texto.specs.Address use is_url
+from Rattle.texto.types use layout-Item as Item, layout-Page as Page, layout-Style as Style, Title, Link
+from native.List use get_elem?
+
+abbrev pub shown : ℕ → Bool
+shown b = leb 32 b && not (eqb b 127)
+
+abbrev pub all_shown : List ℕ → Bool
+all_shown [] = true
+all_shown (b ∷ rest) = shown b && all_shown rest
+
+abbrev pub sound : Item → Bool
+sound (Title bytes) = all_shown bytes
+sound (Link url) = is_url url
+sound (Item.Sheet url) = is_url url
+sound (Item.Text _ _ _ _ _ _ _ _ _ bytes) = all_shown bytes
+sound (Item.Image _ _ _ _ _ _ _ url) = is_url url
+sound (Item.Form _ url) = is_url url
+sound (Item.Field _ _ _ _ _ name value label) = all_shown name && (all_shown value && all_shown label)
+sound (Item.Choice _ value label) = all_shown value && all_shown label
+sound _ = true
+
+abbrev pub all_sound : List Item → Bool
+all_sound [] = true
+all_sound (item ∷ rest) = sound item && all_sound rest
+
+abbrev pub Good : Page → Type 0
+Good page = (all_sound page.items ≡ true) × (all_shown page.run ≡ true)
+
+-- The visits still to make, each a node's index, whether its children are done and a style, all below the limit.
+abbrev pub Waiting : List (ℕ × Bool × Style) → ℕ → Type 0
+Waiting visits limit = (j : ℕ) (visit : ℕ × Bool × Style) → get_elem? visits j ≡ Some visit → visit.0 < limit

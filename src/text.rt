@@ -1,0 +1,164 @@
+//! The text that a browser would show: hidden elements left out, white space joined, one block per line.
+
+use crate::tree::Document;
+
+ghost {
+    from Rattle.texto.specs.Text use
+        Below, Harmless, NoDoubleSpace, NoLeadingSpace, Tidy, Waiting, blank, is_gap, late_control
+};
+
+const SPACE: u8 = b' ';
+const LINE: u8 = b'\n';
+
+/// In a tree each node is visited at most twice, on the way in and on the way out, so the steps are enough.
+#[total]
+pub fn visible_text(doc: &Document) -> Vec<u8>
+    ensures leading { NoLeadingSpace result }
+    ensures double { NoDoubleSpace result }
+    ensures harmless { Harmless result }
+{
+    let size = doc.len();
+    let mut out = Vec::new();
+    let mut gap = 0;
+    let mut visits = Vec::new();
+    visits.push((0, false));
+    'walk: for _ in 0..size.saturating_mul(2) {
+        gap = step(doc, &mut visits, &mut out, gap);
+    }
+    out
+}
+
+/// A visit is a node's index, and whether its children are done. `gap` is what goes before the next word: 0, a
+/// space or a line break. Only a text node has text, and only an element a name.
+#[total]
+fn step(doc: &Document, visits: &mut Vec<(usize, bool)>, out: &mut Vec<u8>, gap: u8) -> u8
+    requires { Waiting visits.old (length doc.now.nodes) × Tidy out.old }
+    requires between { is_gap gap ≡ true }
+    ensures { Waiting visits.new (length doc.now.nodes) × Tidy out.new }
+    ensures between { is_gap result ≡ true }
+{
+    let Some((at, leaving)) = visits.pop() else {
+        return gap;
+    };
+    let node = doc.node(at);
+    if leaving {
+        return gap_at(&node.name, gap);
+    }
+    if is_hidden(&node.name) {
+        return gap;
+    }
+    visits.push((at, true));
+    push_children(visits, &node.children, doc.len());
+    add_text(out, gap_at(&node.name, gap), &node.text)
+}
+
+/// The first child ends on top, so it is visited first.
+#[total]
+fn push_children(visits: &mut Vec<(usize, bool)>, children: &[usize], size: usize)
+    requires { Waiting visits.old size × Below children.now size }
+    ensures { Waiting visits.new size }
+{
+    let mut k = children.len();
+    while k > 0 {
+        k -= 1;
+        visits.push((children[k], false));
+    }
+}
+
+#[total]
+fn add_text(out: &mut Vec<u8>, mut gap: u8, bytes: &[u8]) -> u8
+    requires { Tidy out.old }
+    requires between { is_gap gap ≡ true }
+    ensures { Tidy out.new }
+    ensures between { is_gap result ≡ true }
+{
+    for &byte in bytes {
+        if is_space(byte) {
+            if gap == 0 {
+                gap = SPACE;
+            }
+        } else {
+            put(out, gap, byte);
+            gap = 0;
+        }
+    }
+    gap
+}
+
+/// The gap goes only between words, never first.
+#[total]
+fn put(out: &mut Vec<u8>, gap: u8, byte: u8)
+    requires { Tidy out.old × (blank byte ≡ false) }
+    requires between { is_gap gap ≡ true }
+    ensures { Tidy out.new }
+{
+    if out.len() == 0 {
+        out.push(byte);
+        return;
+    }
+    if gap != 0 {
+        out.push(gap);
+        out.push(byte);
+        return;
+    }
+    let last = out[out.len() - 1];
+    out.push(harmless(last, byte));
+}
+
+/// A terminal may obey U+0080 to U+009F, so U+00A0 stands in for them.
+#[total]
+fn harmless(before: u8, byte: u8) -> u8
+    requires { blank byte ≡ false }
+    ensures { (blank result ≡ false) × (late_control before result ≡ false) }
+{
+    if before == 0xc2 && 0x80 <= byte && byte < 0xa0 { 0xa0 } else { byte }
+}
+
+/// What an element's start or end leaves before the next word.
+#[total]
+fn gap_at(name: &[u8], gap: u8) -> u8
+    requires { is_gap gap ≡ true }
+    ensures { is_gap result ≡ true }
+{
+    if is_block(name) {
+        LINE
+    } else if gap == 0 && is_cell(name) {
+        SPACE
+    } else {
+        gap
+    }
+}
+
+/// White space, and the control bytes that a terminal would obey.
+#[total]
+fn is_space(byte: u8) -> bool
+    ensures { result ≡ blank byte }
+{
+    byte <= b' ' || byte == 127
+}
+
+#[total]
+fn is_hidden(name: &[u8]) -> bool {
+    match name {
+        // Not `head`: its end tag may be left out, and then it would hold the whole body.
+        b"script" | b"style" | b"title" => true,
+        _ => false,
+    }
+}
+
+#[total]
+fn is_block(name: &[u8]) -> bool {
+    match name {
+        b"p" | b"div" | b"h1" | b"h2" | b"h3" | b"h4" | b"h5" | b"h6" | b"li" | b"br" | b"tr" | b"section"
+        | b"article" | b"header" | b"footer" | b"ul" | b"ol" | b"table" | b"pre" | b"blockquote" => true,
+        _ => false,
+    }
+}
+
+#[total]
+fn is_cell(name: &[u8]) -> bool {
+    match name {
+        b"td" | b"th" => true,
+        _ => false,
+    }
+}

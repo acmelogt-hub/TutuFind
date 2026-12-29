@@ -1,0 +1,213 @@
+//! Turns what the user typed as an address into the URL that curl gets.
+
+use crate::tokens::skip;
+
+ghost { from Rattle.texto.specs.Address use all_plain, is_plain, is_url };
+
+/// Without a scheme it is `https`, and with one other than `http` or `https` there is no URL. No byte of the URL can
+/// end the quoted string or the line that holds it in curl's configuration.
+#[total]
+pub fn parse(typed: &[u8]) -> Option<Vec<u8>>
+    ensures { (url : List ℕ) → result ≡ Some url → is_url url ≡ true }
+{
+    let after_http = skip(typed, 0, b"http://");
+    let mut url = if after_http > 0 { b"http://".to_vec() } else { b"https://".to_vec() };
+    let mut i = if after_http > 0 { after_http } else { skip(typed, 0, b"https://") };
+    let host = i;
+    while i < typed.len() && is_host_byte(typed[i]) {
+        url.push(typed[i]);
+        i += 1;
+    }
+    if i == host {
+        return None;
+    }
+    if i < typed.len() && typed[i] == b':' {
+        url.push(b':');
+        i += 1;
+        let port = i;
+        while i < typed.len() && typed[i].is_ascii_digit() {
+            url.push(typed[i]);
+            i += 1;
+        }
+        // Also what refuses `ftp://`, whose scheme reads as a host.
+        if i == port {
+            return None;
+        }
+    }
+    if i < typed.len() && typed[i] != b'/' && typed[i] != b'?' && typed[i] != b'#' {
+        return None;
+    }
+    while i < typed.len() {
+        push_escaped(&mut url, typed[i]);
+        i += 1;
+    }
+    Some(url)
+}
+
+/// The URL of a link in the page at `base`. A link to the same page, or to what isn't `http` or `https`, has none, and
+/// neither has a relative one if `base` isn't a URL. curl takes out the `..` of a path.
+#[total]
+pub fn resolve(base: &[u8], link: &[u8]) -> Option<Vec<u8>>
+    ensures { (url : List ℕ) → result ≡ Some url → is_url url ≡ true }
+{
+    let link = trimmed(link);
+    if skip(link, 0, b"http://") > 0 || skip(link, 0, b"https://") > 0 {
+        return parse(link);
+    }
+    let scheme = skip(base, 0, b"http").max(skip(base, 0, b"https"));
+    let host = skip(base, scheme, b"://");
+    if host == scheme || link.len() == 0 || link[0] == b'#' || has_scheme(link) {
+        return None;
+    }
+    let path = find(base, host, b"/?#");
+    let query = find(base, path, b"?#");
+    let mut url = Vec::new();
+    if skip(link, 0, b"//") > 0 {
+        push_all(&mut url, base, scheme);
+        url.push(b':');
+    } else if link[0] == b'/' {
+        push_all(&mut url, base, path);
+    } else if link[0] == b'?' {
+        push_all(&mut url, base, query);
+    } else {
+        let mut folder = query;
+        while folder > path && base[folder - 1] != b'/' {
+            folder -= 1;
+        }
+        push_all(&mut url, base, folder);
+        if folder == path {
+            url.push(b'/');
+        }
+    }
+    push_all(&mut url, link, link.len());
+    parse(&url)
+}
+
+/// The URL and the body that send a form to `url`. `fields` holds names and values in turn, with a 0 between them. In
+/// a `post` they go in the body, and otherwise in the URL, in place of its query.
+#[total]
+pub fn fill(url: &[u8], fields: &[u8], post: bool) -> Option<(Vec<u8>, Vec<u8>)>
+    ensures { (sent : (List ℕ) × (List ℕ)) → result ≡ Some sent → (is_url sent.0 ≡ true) × (all_plain sent.1 ≡ true) }
+{
+    let mut body = Vec::new();
+    let mut in_name = true;
+    for &byte in fields {
+        if byte == 0 {
+            body.push(if in_name { b'=' } else { b'&' });
+            in_name = !in_name;
+        } else if byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.' || byte == b'_' || byte == b'*' {
+            body.push(byte);
+        } else if byte == b' ' {
+            body.push(b'+');
+        } else {
+            if byte == b'\n' {
+                body.push(b'%');
+                body.push(b'0');
+                body.push(b'D');
+            }
+            body.push(b'%');
+            body.push(hex(byte / 16));
+            body.push(hex(byte % 16));
+        }
+    }
+    if post {
+        return Some((parse(url)?, body));
+    }
+    let mut full = Vec::new();
+    push_all(&mut full, url, find(url, 0, b"?#"));
+    full.push(b'?');
+    push_all(&mut full, &body, body.len());
+    Some((parse(&full)?, Vec::new()))
+}
+
+/// The URL that asks a search engine for `words`, which go at the end of `engine`.
+#[total]
+pub fn search(engine: &[u8], words: &[u8]) -> Option<Vec<u8>>
+    ensures { (url : List ℕ) → result ≡ Some url → is_url url ≡ true }
+{
+    let mut url = engine.to_vec();
+    for &byte in words {
+        if byte.is_ascii_alphanumeric() {
+            url.push(byte);
+        } else {
+            url.push(b'%');
+            url.push(hex(byte / 16));
+            url.push(hex(byte % 16));
+        }
+    }
+    parse(&url)
+}
+
+#[total]
+fn push_all(url: &mut Vec<u8>, bytes: &[u8], stop: usize)
+    requires { stop ≤ length bytes.now }
+{
+    url.extend_from_slice(&bytes[..stop]);
+}
+
+#[total]
+fn trimmed(link: &[u8]) -> &[u8] {
+    let mut stop = link.len();
+    while stop > 0 && link[stop - 1] <= b' ' {
+        stop -= 1;
+    }
+    let mut start = 0;
+    while start < stop && link[start] <= b' ' {
+        start += 1;
+    }
+    &link[start..stop]
+}
+
+/// Whether a `:` comes before any `/`, `?` or `#`, as in `mailto:`.
+#[total]
+fn has_scheme(link: &[u8]) -> bool {
+    let end = find(link, 0, b":/?#");
+    end < link.len() && link[end] == b':'
+}
+
+/// Returns the index of the first byte from `start` on that is one of `wanted`, or the end.
+#[total]
+pub fn find(bytes: &[u8], start: usize, wanted: &[u8]) -> usize
+    requires { start ≤ length bytes.now }
+    ensures { start ≤ result × result ≤ length bytes.now }
+{
+    let mut i = start;
+    while i < bytes.len() {
+        for &byte in wanted {
+            if bytes[i] == byte {
+                return i;
+            }
+        }
+        i += 1;
+    }
+    i
+}
+
+#[total]
+fn push_escaped(url: &mut Vec<u8>, byte: u8)
+    requires { is_url url.old ≡ true }
+    ensures { is_url url.new ≡ true }
+{
+    if byte > b' ' && byte < 127 && byte != b'"' && byte != b'\\' {
+        url.push(byte);
+    } else {
+        url.push(b'%');
+        url.push(hex(byte / 16));
+        url.push(hex(byte % 16));
+    }
+}
+
+#[total]
+fn hex(digit: u8) -> u8
+    requires { digit < 16 }
+    ensures { is_plain result ≡ true }
+{
+    if digit < 10 { b'0' + digit } else { b'A' + (digit - 10) }
+}
+
+#[total]
+fn is_host_byte(byte: u8) -> bool
+    ensures { result ≡ true → is_plain byte ≡ true }
+{
+    byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.' || byte == b'_'
+}

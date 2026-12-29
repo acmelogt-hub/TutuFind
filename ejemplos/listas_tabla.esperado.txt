@@ -1,0 +1,8 @@
+Compras
+Frutas
+Manzana
+Pera
+Pan
+Nombre Edad
+Ana 30
+Fin del documento

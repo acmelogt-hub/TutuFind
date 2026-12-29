@@ -1,0 +1,24 @@
+-- What `address::parse` promises of a URL.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+
+-- A visible ASCII byte that needs no escape between quotes: neither `"` nor `\`.
+abbrev pub is_plain : ℕ → Bool
+is_plain b = (ltb 32 b && ltb b 127) && not (eqb b 34 || eqb b 92)
+
+abbrev pub all_plain : List ℕ → Bool
+all_plain [] = true
+all_plain (b ∷ rest) = is_plain b && all_plain rest
+
+abbrev pub begins : List ℕ → List ℕ → Bool
+begins [] _ = true
+begins (_ ∷ _) [] = false
+begins (p ∷ ps) (b ∷ rest) = eqb p b && begins ps rest
+
+-- `http://` and `https://`
+abbrev pub is_url : List ℕ → Bool
+is_url url = all_plain url
+    && (begins [ 104, 116, 116, 112, 58, 47, 47 ] url || begins [ 104, 116, 116, 112, 115, 58, 47, 47 ] url)

@@ -1,0 +1,38 @@
+# Mantenedor: Oliverio
+#
+# Todavía no está publicado: el código fuente es un tarball local que sale de
+# `make tarball` (git archive de HEAD), en esta misma carpeta.
+# Al publicarlo, cambiar `source` por la URL del tarball de la versión (o del
+# repositorio, con su etiqueta) y poner la suma real en `sha256sums`
+# (con `updpkgsums`). Mientras tanto, SKIP.
+#
+# `options=('!strip')`: bin/texto y bin/tutufind-guiones son binarios
+# verificados; no se les quita nada.
+
+pkgname=tutufind
+pkgver=7.0.0
+pkgrel=1
+pkgdesc='Navegador web ligero: muestra el texto de las páginas y usa WebKit para lo que no puede'
+arch=('x86_64')
+license=('GPL-3.0-or-later' 'MIT' 'custom:OFL')
+depends=('sdl2-compat' 'sdl2_ttf' 'sdl2_image' 'curl')
+optdepends=(
+    'wpewebkit: páginas que necesitan JavaScript o video (YouTube y otros sitios pesados)'
+    'gst-plugins-base: reproducción de video en WebKit'
+    'gst-plugins-good: reproducción de video en WebKit'
+    'gst-plugins-bad: reproducción de video en WebKit'
+    'gst-libav: códecs de video en WebKit'
+)
+options=('!strip')
+source=("tutufind-$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+    cd "$srcdir/tutufind-$pkgver"
+    make
+}
+
+package() {
+    cd "$srcdir/tutufind-$pkgver"
+    make DESTDIR="$pkgdir" PREFIX=/usr instalar
+}

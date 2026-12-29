@@ -1,0 +1,26 @@
+name: pruebas
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  pruebas:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Instalar dependencias
+        run: |
+          pacman -Syu --noconfirm --needed base-devel pkgconf git python rust \
+            sdl2-compat sdl2_ttf sdl2_image curl xorg-server-xvfb xdotool imagemagick ttf-dejavu
+
+      - name: Compilar
+        run: make
+
+      - name: Probar bajo Xvfb
+        run: xvfb-run -a make probar

@@ -1,0 +1,58 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use get_elem?
+
+-- What `visible_text` promises of its bytes. 32 is the ASCII space.
+
+abbrev pub NoLeadingSpace : List ℕ → Type 0
+NoLeadingSpace bytes = get_elem? bytes 0 ≢ Some 32
+
+abbrev pub NoDoubleSpace : List ℕ → Type 0
+NoDoubleSpace bytes = (i : ℕ) → get_elem? bytes i ≡ Some 32 → get_elem? bytes (suc i) ≢ Some 32
+
+-- Bytes that a terminal would obey: the control bytes but the line break, and U+0080 to U+009F, which UTF-8 writes as
+-- 194 and then a byte from 128 to 159.
+abbrev pub control : ℕ → Bool
+control byte = (ltb byte 32 && not (eqb byte 10)) || eqb byte 127
+
+abbrev pub late_control : ℕ → ℕ → Bool
+late_control before byte = eqb before 194 && (leb 128 byte && ltb byte 160)
+
+abbrev pub Harmless : List ℕ → Type 0
+Harmless bytes = (i b : ℕ) → get_elem? bytes i ≡ Some b
+    → (control b ≡ false) × ((c : ℕ) → get_elem? bytes (suc i) ≡ Some c → late_control b c ≡ false)
+
+-- All of it at once, as a walk along the bytes. The first argument is the byte before them, so 32 forbids a leading
+-- space.
+abbrev pub fits : ℕ → ℕ → Bool
+fits before byte = not (eqb before 32 && eqb byte 32) && (not (late_control before byte) && not (control byte))
+
+abbrev pub clean : ℕ → List ℕ → Bool
+clean _ [] = true
+clean before (x ∷ rest) = fits before x && clean x rest
+
+abbrev pub last_or : ℕ → List ℕ → ℕ
+last_or otherwise [] = otherwise
+last_or _ (x ∷ rest) = last_or x rest
+
+-- The output between two steps: clean, and not ending in a space, so a space may still come before a word.
+abbrev pub Tidy : List ℕ → Type 0
+Tidy bytes = (clean 32 bytes ≡ true) × (last_or 0 bytes ≢ 32)
+
+-- White space and control bytes.
+abbrev pub blank : ℕ → Bool
+blank byte = leb byte 32 || eqb byte 127
+
+-- What may go before a word: nothing, a line break or a space.
+abbrev pub is_gap : ℕ → Bool
+is_gap gap = eqb gap 0 || (eqb gap 10 || eqb gap 32)
+
+-- The visits still to make, each a node's index and whether its children are done, all below the limit.
+abbrev pub Waiting : List (ℕ × Bool) → ℕ → Type 0
+Waiting visits limit = (j : ℕ) (visit : ℕ × Bool) → get_elem? visits j ≡ Some visit → visit.0 < limit
+
+abbrev pub Below : List ℕ → ℕ → Type 0
+Below indices limit = (j index : ℕ) → get_elem? indices j ≡ Some index → index < limit

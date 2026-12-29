@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=TutuFind
+GenericName=Navegador web
+Comment=Navegador web ligero: muestra el texto de las páginas
+Keywords=navegador;web;internet;texto;
+Exec=tutufind-ventana %u
+Icon=tutufind
+Terminal=false
+StartupNotify=true
+StartupWMClass=tutufind
+Categories=Network;WebBrowser;
+MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;

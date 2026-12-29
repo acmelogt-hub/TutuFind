@@ -1,0 +1,189 @@
+//! The tree of a page, as an arena: a node's children are indices into `nodes`.
+
+use crate::tokens::{Token, same};
+
+ghost { from Rattle.texto.specs.Tree use Formed, Kids };
+ghost { from native.List use get_elem? };
+
+/// A text node has an empty name. Node 0 is the root, with an empty name and no text.
+#[derive(Drop)]
+pub struct Node {
+    pub name: Vec<u8>,
+    pub text: Vec<u8>,
+    /// As in `Token::Start`.
+    pub attributes: Vec<u8>,
+    pub children: Vec<usize>,
+}
+
+/// Each child comes after its parent, so the tree has no cycle and a walk from 0 ends.
+#[derive(Drop)]
+pub struct Document {
+    nodes: Vec<Node>,
+    ghost formed: { Formed nodes },
+}
+
+impl Document {
+    #[total]
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now.nodes }
+        ensures root { 0 < result }
+    {
+        self.nodes.len()
+    }
+
+    #[total]
+    pub fn node(&self, i: usize) -> &Node
+        requires { i < length self.now.nodes }
+        ensures { get_elem? self.now.nodes i ≡ Some result.now }
+        ensures children {
+            (j c : ℕ) → get_elem? result.now.children j ≡ Some c → (i < c) × (c < length self.now.nodes)
+        }
+    {
+        &self.nodes[i]
+    }
+}
+
+/// How many open elements an end tag looks through, so a page with many stray ones can't take forever.
+const REACH: usize = 512;
+
+#[total]
+pub fn build(tokens: &[Token]) -> Document {
+    let mut nodes = Vec::new();
+    nodes.push(Node { name: Vec::new(), text: Vec::new(), attributes: Vec::new(), children: Vec::new() });
+    let mut stack: Vec<usize> = Vec::new();
+    for token in tokens {
+        let open = match token {
+            Token::Start { name, .. } => still_open(&nodes, &stack, name),
+            _ => stack.len(),
+        };
+        stack.truncate(open);
+        let parent = if stack.len() > 0 { stack[stack.len() - 1] } else { 0 };
+        match token {
+            Token::Start { name, attributes } => {
+                let node = Node { name: copy(name), text: Vec::new(), attributes: copy(attributes), children: Vec::new() };
+                let i = add(&mut nodes, parent, node);
+                if !is_void(name) {
+                    stack.push(i);
+                }
+            }
+            Token::End { name } => {
+                let mut k = stack.len();
+                let bottom = k.saturating_sub(REACH);
+                while k > bottom {
+                    let open = &nodes[stack[k - 1]].name;
+                    if *open == *name {
+                        stack.truncate(k - 1);
+                        break;
+                    }
+                    if is_cell(open) && !is_table(name) {
+                        break;
+                    }
+                    k -= 1;
+                }
+            }
+            Token::Text { bytes } => {
+                add(&mut nodes, parent, Node { name: Vec::new(), text: copy(bytes), attributes: Vec::new(), children: Vec::new() });
+            }
+        }
+    }
+    Document { nodes }
+}
+
+/// How many open elements stay open when one called `name` starts. An element of a list, or a part of a table, ends the
+/// one before it, and a block ends an open paragraph, since their end tags may be left out.
+#[total]
+fn still_open(nodes: &[Node], stack: &[usize], name: &[u8]) -> usize {
+    let k = stack.len();
+    if !ends(name, name) && !ends(name, b"p") {
+        return k;
+    }
+    let mut at = k;
+    let bottom = k.saturating_sub(REACH);
+    while at > bottom {
+        at -= 1;
+        if stack[at] < nodes.len() {
+            let open = &nodes[stack[at]].name;
+            if ends(name, open) {
+                return at;
+            }
+            if holds(open) {
+                return k;
+            }
+        }
+    }
+    k
+}
+
+/// Whether the start of `name` ends an open `other`.
+#[total]
+fn ends(name: &[u8], other: &[u8]) -> bool {
+    match name {
+        b"li" => same(other, b"li"),
+        b"option" => same(other, b"option"),
+        b"dt" | b"dd" => same(other, b"dt") || same(other, b"dd"),
+        b"td" | b"th" => is_cell(other),
+        b"tr" => same(other, b"tr"),
+        b"thead" | b"tbody" | b"tfoot" => same(other, b"thead") || same(other, b"tbody") || same(other, b"tfoot"),
+        b"p" | b"div" | b"ul" | b"ol" | b"dl" | b"table" | b"h1" | b"h2" | b"h3" | b"h4" | b"h5" | b"h6" | b"pre" | b"hr"
+        | b"form" | b"blockquote" | b"section" | b"article" | b"header" | b"footer" | b"nav" | b"main" | b"aside" | b"figure" => {
+            same(other, b"p")
+        }
+        _ => false,
+    }
+}
+
+/// Whether what starts inside `name` ends nothing outside it.
+#[total]
+fn holds(name: &[u8]) -> bool {
+    match name {
+        b"ul" | b"ol" | b"menu" | b"dl" | b"table" | b"select" | b"button" => true,
+        _ => false,
+    }
+}
+
+#[total]
+pub fn is_cell(name: &[u8]) -> bool {
+    same(name, b"td") || same(name, b"th")
+}
+
+/// The end tags that may end a cell from inside it.
+#[total]
+fn is_table(name: &[u8]) -> bool {
+    match name {
+        b"table" | b"thead" | b"tbody" | b"tfoot" | b"tr" | b"td" | b"th" => true,
+        _ => false,
+    }
+}
+
+/// Appends a leaf below `parent`, and returns its index.
+#[total]
+fn add(nodes: &mut Vec<Node>, parent: usize, node: Node) -> usize
+    requires parent { parent < length nodes.old }
+    requires leaf { node.children ≡ [] }
+    ensures index { result ≡ length nodes.old }
+    ensures grows { length nodes.new ≡ length nodes.old + 1 }
+    ensures kept { Kids nodes.old → Kids nodes.new }
+{
+    let i = nodes.len();
+    nodes.push(node);
+    nodes[parent].children.push(i);
+    i
+}
+
+#[total]
+fn copy(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for &b in bytes {
+        out.push(b);
+    }
+    out
+}
+
+#[total]
+fn is_void(name: &[u8]) -> bool {
+    match name {
+        b"area" | b"base" | b"br" | b"col" | b"embed" | b"hr" | b"img" | b"input" | b"link" | b"meta"
+        | b"source" | b"track" | b"wbr" => true,
+        _ => false,
+    }
+}

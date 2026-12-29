@@ -1,0 +1,1434 @@
+//! Decides how each element looks: first as TutuFind draws it, and then as the page's sheets ask.
+
+use crate::address;
+use crate::css::{self, Family, Sheet, View, WORK};
+use crate::tokens::{attribute, same, skip};
+use crate::tree::{Document, Node, is_cell};
+use crate::value::{Length, Scale, ZERO, after, at, blanks, color, cut, is_blank, length, number, pixels, scan, times, word};
+
+ghost { from Rattle.texto.specs.Address use is_url };
+
+pub const BODY: usize = 0;
+pub const MONO: usize = 1;
+pub const TITLE: usize = 2;
+pub const BOLD: usize = 3;
+
+pub const LEFT: u8 = 0;
+pub const CENTER: u8 = 1;
+pub const RIGHT: u8 = 2;
+/// As in a `<center>`, which moves blocks and not only text.
+pub const MIDDLE: u8 = 3;
+
+/// The sheets of its own that a page may link to.
+pub const SHEETS: usize = 64;
+
+/// How an element's text is written, whatever its place. What is inside it starts with the same.
+///
+/// A color is 0 for the one that TutuFind would choose, 1 for its ink, and otherwise as `paint` leaves it.
+#[derive(Clone, Copy)]
+pub struct Look {
+    pub font: usize,
+    pub size: usize,
+    /// The distance between lines, and how much of the size it is, in thousandths, or 0 if it is fixed.
+    pub line: usize,
+    pub ratio: usize,
+    pub color: usize,
+    pub align: u8,
+    pub gray: bool,
+    pub bold: bool,
+    pub italic: bool,
+    pub upper: bool,
+    /// Whether a link has no line below, and other text has one below or through it.
+    pub bare: bool,
+    pub under: bool,
+    pub struck: bool,
+    /// Whether spaces and line breaks are kept, and whether lines don't wrap.
+    pub raw: bool,
+    pub unbroken: bool,
+    /// Whether lists have no marks.
+    pub unmarked: bool,
+    /// Whether the text is the page's title, which goes in no line.
+    pub title: bool,
+    pub hidden: bool,
+    /// Whether it is a row of headings, or a cell of one.
+    pub head: bool,
+    /// Whether the page chose the font.
+    pub chosen: bool,
+    /// For an image, its place among the page's.
+    pub order: usize,
+    /// The element's shape, counted from 1, or 0 for `plain_shape`.
+    pub shape: usize,
+    /// The last of the page's variables that this element sees, counted from 1.
+    pub variables: usize,
+}
+
+pub const PLAIN: Look = Look {
+    font: BODY,
+    size: 17,
+    line: 28,
+    ratio: 1650,
+    color: 0,
+    align: LEFT,
+    gray: false,
+    bold: false,
+    italic: false,
+    upper: false,
+    bare: false,
+    under: false,
+    struck: false,
+    raw: false,
+    unbroken: false,
+    unmarked: false,
+    title: false,
+    hidden: false,
+    head: false,
+    chosen: false,
+    order: 0,
+    shape: 0,
+    variables: 0,
+};
+
+#[derive(Clone, Copy)]
+pub struct Sides<T> {
+    pub top: T,
+    pub right: T,
+    pub bottom: T,
+    pub left: T,
+}
+
+#[derive(Clone, Copy)]
+pub struct Border {
+    width: usize,
+    shown: bool,
+    pub color: usize,
+}
+
+/// How an element is placed: in the text, as a block, as a block in the text, or as a part of a table.
+#[total]
+#[derive(Clone, Copy, PartialEq)]
+pub enum Outer {
+    Inline,
+    Block,
+    Atom,
+    Part,
+}
+
+/// How what is inside an element is placed.
+#[total]
+#[derive(Clone, Copy, PartialEq)]
+pub enum Inner {
+    Flow,
+    /// Side by side, or one below the other.
+    Row,
+    Stack,
+    Grid,
+}
+
+/// The place of an element, which nothing inside it takes from it.
+#[derive(Clone, Copy)]
+pub struct Shape {
+    pub outer: Outer,
+    pub inner: Inner,
+    /// None is `auto`.
+    pub margin: Sides<Option<Length>>,
+    /// Whether the page chose the space above.
+    pub strict: bool,
+    pub padding: Sides<Length>,
+    pub border: Sides<Border>,
+    pub radius: usize,
+    pub back: usize,
+    pub width: Option<Length>,
+    pub least: Option<Length>,
+    pub most: Option<Length>,
+    /// The least height, in pixels.
+    pub height: usize,
+    /// Whether the width counts the padding and the border.
+    pub whole: bool,
+    pub floats: bool,
+    // The rest is for the elements of a `flex` or a `grid`, or for one itself.
+    pub grow: usize,
+    pub wraps: bool,
+    pub across: Length,
+    pub down: Length,
+    /// `s`, `c`, `e`, `b` or `a`: at the start, the center or the end, or with space between or around.
+    pub justify: u8,
+    /// `s`, `c`, `e`, or `f` to fill.
+    pub items: u8,
+    /// The place of a grid's columns in `Styles::tracks`, counted from 1, and the columns that an element takes.
+    pub tracks: usize,
+    pub span: usize,
+}
+
+const NO_BORDER: Border = Border { width: 3, shown: false, color: 1 };
+
+const NO_SHAPE: Shape = Shape {
+    outer: Outer::Inline,
+    inner: Inner::Flow,
+    margin: Sides { top: Some(ZERO), right: Some(ZERO), bottom: Some(ZERO), left: Some(ZERO) },
+    strict: false,
+    padding: Sides { top: ZERO, right: ZERO, bottom: ZERO, left: ZERO },
+    border: Sides { top: NO_BORDER, right: NO_BORDER, bottom: NO_BORDER, left: NO_BORDER },
+    radius: 0,
+    back: 0,
+    width: None,
+    least: None,
+    most: None,
+    height: 0,
+    whole: false,
+    floats: false,
+    grow: 0,
+    wraps: false,
+    across: ZERO,
+    down: ZERO,
+    justify: b's',
+    items: b'f',
+    tracks: 0,
+    span: 1,
+};
+
+/// The width of a grid's column. With `share` it takes that part of what the others leave, and with `fits` there are as
+/// many as fit.
+#[derive(Clone, Copy)]
+pub struct Track {
+    pub length: Length,
+    pub share: usize,
+    pub auto: bool,
+    pub fits: bool,
+}
+
+#[derive(Drop)]
+pub struct Styles {
+    pub looks: Vec<Look>,
+    pub shapes: Vec<Shape>,
+    pub tracks: Vec<Vec<Track>>,
+    /// The color of the whole page, or 0.
+    pub canvas: usize,
+    /// Whether the page chooses the width of its text.
+    pub sized: bool,
+    /// The element that `body` is.
+    pub body: usize,
+}
+
+/// A custom property. `next` is the one that was in sight before it, counted from 1.
+#[derive(Clone, Copy)]
+struct Variable {
+    name: u64,
+    value: (usize, usize),
+    next: usize,
+}
+
+/// More shapes or variables than this would only take memory.
+const SHAPES: usize = 300_000;
+const VARIABLES: usize = 2_000_000;
+
+/// What takes an element out of sight only if it comes with something else.
+#[derive(Clone, Copy)]
+struct Tricks {
+    gone: bool,
+    loose: bool,
+    away: bool,
+    folded: bool,
+    clips: bool,
+    lettered: bool,
+}
+
+// ---- The page
+
+/// The look of each node, with that of a text node being its element's, and the shapes that the page chose.
+#[total]
+pub fn styles(doc: &Document, view: View, linked: &[Vec<u8>], base: &[u8]) -> Styles {
+    let mut looks = Vec::new();
+    for _ in 0..doc.len() {
+        looks.push(PLAIN);
+    }
+    let mut styles = Styles { looks, shapes: Vec::new(), tracks: Vec::new(), canvas: 0, sized: false, body: 0 };
+    let family = css::family(doc);
+    styles.body = family.body;
+    let mut sheet = css::sheet();
+    if view.styled {
+        gather(doc, &mut sheet, view, linked, base);
+    }
+    let mut variables = Vec::new();
+    let mut work = 0;
+    let mut images: usize = 0;
+    for i in 0..doc.len() {
+        let node = doc.node(i);
+        if i >= styles.looks.len() {
+            return styles;
+        }
+        if view.styled && (i == 0 || node.name.len() > 0) {
+            dress(doc, view, &family, &mut sheet, &mut variables, &mut work, &mut styles, i);
+        }
+        if i >= styles.looks.len() {
+            return styles;
+        }
+        if same(&node.name, b"img") {
+            styles.looks[i].order = images;
+            images = images.saturating_add(1);
+        }
+        if same(&node.name, b"tr") {
+            styles.looks[i].head = is_head(doc, &node.children);
+        }
+        let around = styles.looks[i];
+        for &child in &node.children {
+            if child < doc.len() && child < styles.looks.len() {
+                styles.looks[child] = plain_look(doc.node(child), around, view.styled);
+            }
+        }
+    }
+    styles
+}
+
+/// Reads the page's sheets, in the order in which it names them.
+#[total]
+fn gather(doc: &Document, sheet: &mut Sheet, view: View, linked: &[Vec<u8>], base: &[u8]) {
+    let mut count: usize = 0;
+    for i in 0..doc.len() {
+        let node = doc.node(i);
+        if same(&node.name, b"link") && sheet_url(node, view, base).is_some() {
+            if count < linked.len() {
+                css::add(sheet, &linked[count], view);
+            }
+            count = count.saturating_add(1);
+        }
+        if same(&node.name, b"style") && css::fits_media(&attribute(&node.attributes, b"media").unwrap_or(Vec::new()), view) {
+            for &child in &node.children {
+                if child < doc.len() {
+                    css::add(sheet, &doc.node(child).text, view);
+                }
+            }
+        }
+    }
+}
+
+/// The URL of the sheet that a `<link>` asks for, if the page needs it.
+#[total]
+pub fn sheet_url(node: &Node, view: View, base: &[u8]) -> Option<Vec<u8>>
+    ensures { (url : List ℕ) → result ≡ Some url → is_url url ≡ true }
+{
+    let tag = node.attributes.as_slice();
+    let mut is_sheet = false;
+    let relation = attribute(tag, b"rel")?;
+    let mut i = 0;
+    for _ in 0..relation.len() {
+        let (word, end) = word(&relation, i);
+        is_sheet = is_sheet || same(word, b"stylesheet");
+        if same(word, b"alternate") {
+            return None;
+        }
+        i = end;
+    }
+    if !is_sheet || !css::fits_media(&attribute(tag, b"media").unwrap_or(Vec::new()), view) {
+        return None;
+    }
+    address::resolve(base, &attribute(tag, b"href")?)
+}
+
+// ---- Without sheets
+
+#[total]
+pub fn look_at(looks: &[Look], i: usize) -> Look {
+    if i < looks.len() { looks[i] } else { PLAIN }
+}
+
+/// Whether a row has headings and no other cell.
+#[total]
+fn is_head(doc: &Document, children: &[usize]) -> bool {
+    let mut head = false;
+    for &child in children {
+        if child < doc.len() {
+            let name = &doc.node(child).name;
+            if same(name, b"td") {
+                return false;
+            }
+            head = head || same(name, b"th");
+        }
+    }
+    head
+}
+
+/// The look of a node inside one with the look `around`, before any sheet.
+#[total]
+fn plain_look(node: &Node, around: Look, styled: bool) -> Look {
+    let name = node.name.as_slice();
+    let around = Look { shape: 0, ..around };
+    if name.len() == 0 {
+        return around;
+    }
+    let put_away = node.attributes.len() > 0
+        && (attribute(&node.attributes, b"hidden").is_some() || (!styled && is_put_away(&node.attributes)));
+    let look = Look { hidden: around.hidden || is_hidden(name) || put_away, ..around };
+    if let Some((size, line, _)) = heading(name) {
+        let font = if look.chosen { BODY } else { TITLE };
+        return Look { font, bold: true, ..sized(look, size, line) };
+    }
+    match name {
+        b"title" => Look { title: true, ..look },
+        b"b" | b"strong" => Look { bold: true, ..look },
+        b"i" | b"em" | b"cite" | b"var" | b"dfn" => Look { italic: true, ..look },
+        b"s" | b"del" | b"strike" => Look { struck: true, ..look },
+        b"u" | b"ins" => Look { under: true, ..look },
+        b"small" => sized(look, scaled(look.size, 850), scaled(look.line, 850)),
+        b"a" if attribute(&node.attributes, b"href").is_some() => Look { color: 0, bare: false, ..look },
+        b"code" | b"kbd" | b"samp" | b"tt" => {
+            // On lines as tall as those around.
+            let size = if look.font == MONO { look.size } else { scaled(look.size, if look.size < 17 { 933 } else { 883 }) };
+            Look { font: MONO, size, ..look }
+        }
+        b"pre" => Look { font: MONO, raw: true, ..sized(look, 14, 22) },
+        b"center" => Look { align: MIDDLE, ..look },
+        b"button" => Look { font: BODY, size: 15, bold: false, ..look },
+        b"caption" => Look { gray: true, ..sized(look, 15, 24) },
+        b"th" if around.head => Look { font: MONO, gray: true, upper: true, raw: false, bold: false, ..sized(look, 13, 24) },
+        b"td" | b"th" => {
+            let look = if look.size == PLAIN.size && look.line == PLAIN.line { sized(look, 15, 24) } else { look };
+            Look { bold: same(name, b"th"), raw: false, ..look }
+        }
+        _ => look,
+    }
+}
+
+#[total]
+fn sized(look: Look, size: usize, line: usize) -> Look {
+    Look { size, line, ratio: line.saturating_mul(1000) / size.max(1), ..look }
+}
+
+/// `value * share`, with the share in thousandths, to the closest.
+#[total]
+fn scaled(value: usize, share: usize) -> usize {
+    value.saturating_mul(share).saturating_add(500) / 1000
+}
+
+/// Whether an attribute takes an element out of a page whose style isn't used.
+#[total]
+fn is_put_away(tag: &[u8]) -> bool {
+    let Some(style) = attribute(tag, b"style") else {
+        return false;
+    };
+    let mut plain = Vec::new();
+    for &byte in &style {
+        if byte > b' ' {
+            plain.push(byte);
+        }
+    }
+    for i in 0..plain.len() {
+        if after(&plain, i, b"display:none") > i {
+            return true;
+        }
+    }
+    false
+}
+
+/// A heading's size, line and the space above it.
+#[total]
+pub fn heading(name: &[u8]) -> Option<(usize, usize, usize)> {
+    match name {
+        b"h1" => Some((32, 40, 40)),
+        b"h2" => Some((22, 32, 32)),
+        b"h3" => Some((19, 28, 28)),
+        b"h4" | b"h5" | b"h6" => Some((17, 28, 16)),
+        _ => None,
+    }
+}
+
+/// What has no text to read, or needs what TutuFind can't do.
+#[total]
+fn is_hidden(name: &[u8]) -> bool {
+    match name {
+        b"script" | b"style" | b"template" | b"svg" | b"iframe" | b"object" | b"audio"
+        | b"video" | b"canvas" => true,
+        _ => false,
+    }
+}
+
+/// The shape of an element before any sheet.
+#[total]
+pub fn plain_shape(name: &[u8], is_body: bool) -> Shape {
+    let (above, below, left, padding) = if is_body {
+        (0, 0, 8, 0)
+    } else if let Some((_, _, above)) = heading(name) {
+        (above, if above == 40 { 20 } else { 8 }, 0, 0)
+    } else {
+        match name {
+            b"" => return NO_SHAPE,
+            b"p" | b"dl" | b"figure" | b"table" => (16, 16, 0, 0),
+            b"ul" | b"menu" => (0, 16, 0, 24),
+            b"ol" => (0, 16, 0, 36),
+            b"li" => (4, 0, 0, 0),
+            b"blockquote" => (16, 16, 0, 24),
+            b"dd" => (0, 0, 0, 24),
+            b"pre" => (16, 16, 0, 16),
+            b"hr" => (16, 16, 0, 0),
+            b"tr" | b"td" | b"th" => return Shape { outer: Outer::Part, ..NO_SHAPE },
+            b"div" | b"caption" | b"section" | b"article" | b"header" | b"footer" | b"main" | b"nav" | b"aside" | b"dt"
+            | b"figcaption" | b"form" | b"fieldset" | b"address" | b"details" | b"summary" | b"center" | b"body" | b"html"
+            | b"legend" | b"hgroup" | b"dialog" => (0, 0, 0, 0),
+            _ => return NO_SHAPE,
+        }
+    };
+    let is_pre = same(name, b"pre") && !is_body;
+    let (side, round) = (whole(left), if is_pre { whole(16) } else { ZERO });
+    Shape {
+        outer: Outer::Block,
+        margin: Sides { top: Some(whole(above)), right: Some(side), bottom: Some(whole(below)), left: Some(side) },
+        padding: Sides { top: round, right: round, bottom: round, left: whole(padding) },
+        back: if is_pre { 1 } else { 0 },
+        ..NO_SHAPE
+    }
+}
+
+#[total]
+fn whole(pixels: usize) -> Length {
+    Length { px: pixels.min(1_000_000) as i64 * 1000, ..ZERO }
+}
+
+/// How wide a side's line is.
+#[total]
+pub fn thickness(border: Border) -> usize {
+    if border.shown { border.width } else { 0 }
+}
+
+// ---- With them
+
+/// Applies to an element what the page asks for it.
+#[total]
+fn dress(
+    doc: &Document,
+    view: View,
+    family: &Family,
+    sheet: &mut Sheet,
+    variables: &mut Vec<Variable>,
+    work: &mut usize,
+    styles: &mut Styles,
+    i: usize,
+) {
+    if i >= doc.len() || i >= styles.looks.len() || i >= family.kin.len() {
+        return;
+    }
+    let node = doc.node(i);
+    let mut look = styles.looks[i];
+    let around = look_at(&styles.looks, family.kin[i].parent);
+    let kept = sheet.declarations.len();
+    let found = css::matches(sheet, doc, family, i, work);
+    let mut own = (kept, kept);
+    if node.attributes.len() > 0 {
+        inline(sheet, &hints(node));
+        own.0 = sheet.declarations.len();
+        inline(sheet, &attribute(&node.attributes, b"style").unwrap_or(Vec::new()));
+        own.1 = sheet.declarations.len();
+    }
+    // Which declarations count, the last one the most.
+    let mut order = Vec::new();
+    for index in kept..own.0 {
+        order.push(index);
+    }
+    for important in [false, true] {
+        for &(_, _, first, last) in &found {
+            for index in first..last {
+                *work = work.saturating_add(1);
+                if *work >= WORK {
+                    break;
+                }
+                add_if(sheet, index, important, &mut order);
+            }
+        }
+        for index in own.0..own.1 {
+            add_if(sheet, index, important, &mut order);
+        }
+    }
+    if order.len() == 0 {
+        return;
+    }
+    let is_body = i == family.body;
+    let mut shape = plain_shape(&node.name, is_body);
+    let mut tricks = Tricks { gone: look.hidden && !around.hidden, loose: false, away: false, folded: false, clips: false, lettered: false };
+    // The variables first, and then the size of the text, which others are measured in.
+    for pass in 0..3 {
+        for &index in &order {
+            if index >= sheet.declarations.len() {
+                continue;
+            }
+            let declaration = sheet.declarations[index];
+            let name = cut(&sheet.text, declaration.name.0, declaration.name.1);
+            let kind = if at(name, 0) == b'-' && at(name, 1) == b'-' {
+                0
+            } else if name == b"font-size" || name == b"font" {
+                1
+            } else {
+                2
+            };
+            if kind != pass {
+                continue;
+            }
+            if pass == 0 {
+                if variables.len() < VARIABLES {
+                    let name = css::hashed(name, css::TAG);
+                    variables.push(Variable { name, value: declaration.value, next: look.variables });
+                    look.variables = variables.len();
+                }
+                continue;
+            }
+            let long = declaration.value.1.saturating_sub(declaration.value.0);
+            *work = work.saturating_add(5).saturating_add(long / 8);
+            if long > 4000 || *work >= WORK {
+                continue;
+            }
+            let Some(value) = expanded(sheet, variables, look.variables, declaration.value, view.dark, work) else {
+                continue;
+            };
+            let em = if pass == 2 { look.size } else if i == family.root { 16 } else { around.size };
+            let rem = if i == family.root { 16 } else { root_size(styles, family) };
+            let scale = Scale { em, rem, width: view.width, height: view.height };
+            if pass == 1 {
+                apply_size(&mut look, around, name, &value, scale);
+            }
+            if !apply_look(&mut look, around, name, &value, scale) {
+                apply_shape(&mut shape, &mut tricks, styles, node, name, &value, scale);
+            }
+        }
+    }
+    sheet.declarations.truncate(kept);
+    // What floats over the page once something is open.
+    let above = family.kin[i].parent;
+    if tricks.loose && above < doc.len() && same(&doc.node(above).name, b"details") && attribute(&doc.node(above).attributes, b"open").is_none() {
+        tricks.gone = true;
+    }
+    let line = look.line.max(scaled(look.size, 900));
+    look.line = line;
+    look.hidden = around.hidden || tricks.gone || (tricks.loose && tricks.away) || (tricks.clips && tricks.folded);
+    if tricks.lettered {
+        shape.back = 0;
+    }
+    // What looks like a button is one, even if it is just a link in the text.
+    if shape.outer == Outer::Inline && shape.padding.top.px >= 3000 && (shape.back > 0 || thickness(shape.border.top) > 0) {
+        shape.outer = Outer::Atom;
+    }
+    if i == family.root || is_body {
+        if shape.back > 1 && (i == family.root || styles.canvas == 0) {
+            styles.canvas = shape.back;
+        }
+        shape.back = 0;
+    }
+    let is_box = shape.outer == Outer::Block || shape.outer == Outer::Atom;
+    if is_box && !look.hidden && (shape.width.is_some() || shape.most.is_some() || shape.inner != Inner::Flow) {
+        styles.sized = styles.sized || !(same(&node.name, b"table") || same(&node.name, b"img") || is_field(&node.name));
+    }
+    if styles.shapes.len() < SHAPES {
+        styles.shapes.push(shape);
+        look.shape = styles.shapes.len();
+    }
+    if i < styles.looks.len() {
+        styles.looks[i] = look;
+    }
+}
+
+#[total]
+fn root_size(styles: &Styles, family: &Family) -> usize {
+    let look = look_at(&styles.looks, family.root);
+    // TutuFind's own size is a pixel more than what pages expect.
+    if look.chosen || look.size != PLAIN.size { look.size } else { 16 }
+}
+
+#[total]
+fn inline(sheet: &mut Sheet, style: &[u8]) {
+    let from = sheet.text.len();
+    for &byte in style {
+        sheet.text.push(byte);
+    }
+    let to = sheet.text.len();
+    css::declare(sheet, from, to);
+}
+
+#[total]
+fn add_if(sheet: &Sheet, index: usize, important: bool, order: &mut Vec<usize>) {
+    if index < sheet.declarations.len() && sheet.declarations[index].important == important {
+        order.push(index);
+    }
+}
+
+/// What old attributes ask for, as a `style` would.
+#[total]
+fn hints(node: &Node) -> Vec<u8> {
+    let tag = node.attributes.as_slice();
+    let mut style = Vec::new();
+    let name = node.name.as_slice();
+    let is_table = same(name, b"table");
+    hint(&mut style, tag, b"bgcolor", b"background-color:", b"");
+    if same(name, b"body") {
+        hint(&mut style, tag, b"text", b"color:", b"");
+    }
+    if same(name, b"font") {
+        hint(&mut style, tag, b"color", b"color:", b"");
+        hint(&mut style, tag, b"face", b"font-family:", b"");
+        hint(&mut style, tag, b"size", b"-tutu-size:", b"");
+    }
+    if is_table || is_cell(name) || same(name, b"hr") {
+        let is_plain = at(&attribute(tag, b"width").unwrap_or(Vec::new()), 0).is_ascii_digit();
+        if is_plain {
+            hint(&mut style, tag, b"width", b"-tutu-width:", b"");
+        }
+    }
+    if is_table {
+        if same(&attribute(tag, b"align").unwrap_or(Vec::new()), b"center") {
+            style.extend_from_slice(b"margin-left:auto;margin-right:auto;");
+        }
+    } else if !same(name, b"img") {
+        hint(&mut style, tag, b"align", b"text-align:", b"");
+    }
+    style
+}
+
+#[total]
+fn hint(style: &mut Vec<u8>, tag: &[u8], name: &[u8], start: &[u8], end: &[u8]) {
+    if let Some(value) = attribute(tag, name) {
+        style.extend_from_slice(start);
+        style.extend_from_slice(&value);
+        style.extend_from_slice(end);
+        style.push(b';');
+    }
+}
+
+/// A value with its variables replaced, and with one color for each `light-dark`, or nothing if a variable has no value.
+#[total]
+fn expanded(
+    sheet: &Sheet,
+    variables: &[Variable],
+    last: usize,
+    value: (usize, usize),
+    is_dark: bool,
+    work: &mut usize,
+) -> Option<Vec<u8>> {
+    let mut out = cut(&sheet.text, value.0, value.1).to_vec();
+    for _ in 0..32 {
+        let mut start = out.len();
+        let mut from = 0;
+        for i in 0..out.len() {
+            let byte = at(&out, i);
+            if byte == b'v' || byte == b'l' {
+                from = after(&out, i, if byte == b'v' { b"var(" } else { b"light-dark(" });
+                if from > i {
+                    start = i;
+                    break;
+                }
+            }
+        }
+        if start == out.len() {
+            return Some(out);
+        }
+        *work = work.saturating_add(20);
+        if out.len() > 4000 || *work >= WORK {
+            return None;
+        }
+        let from = blanks(&out, from, out.len());
+        let end = scan(&out, from, out.len(), b")");
+        let comma = scan(&out, from, end, b",");
+        let rest = blanks(&out, comma.saturating_add(1), end);
+        let mut stop = from;
+        for i in from..comma {
+            if is_blank(at(&out, i)) {
+                break;
+            }
+            stop = i.saturating_add(1);
+        }
+        let name = css::hashed(cut(&out, from, stop), css::TAG);
+        let mut next = cut(&out, 0, start).to_vec();
+        let found = if at(&out, start) == b'v' { find(variables, last, name) } else { None };
+        match found {
+            None if at(&out, start) == b'l' => {
+                next.extend_from_slice(if is_dark { cut(&out, rest, end) } else { cut(&out, from, comma) });
+            }
+            Some((from, to)) => next.extend_from_slice(cut(&sheet.text, from, to)),
+            None if comma < end => next.extend_from_slice(cut(&out, rest, end)),
+            None => return None,
+        }
+        next.extend_from_slice(cut(&out, end.saturating_add(1), out.len()));
+        out = next;
+    }
+    None
+}
+
+#[total]
+fn find(variables: &[Variable], last: usize, name: u64) -> Option<(usize, usize)> {
+    let mut i = last;
+    for _ in 0..4000 {
+        if i == 0 || i > variables.len() {
+            return None;
+        }
+        let variable = variables[i - 1];
+        if variable.name == name {
+            return Some(variable.value);
+        }
+        i = variable.next;
+    }
+    None
+}
+
+/// A color to draw with: 2 more than its three bytes, with how much it covers above them.
+#[total]
+fn paint(color: (usize, usize)) -> usize {
+    color.0.min(0xff_ffff) + color.1.min(255) * 0x100_0000 + 2
+}
+
+/// What a paint looks like over `below`, both as 0xRRGGBB.
+#[total]
+pub fn over(paint: usize, below: usize) -> usize {
+    let color = paint.saturating_sub(2);
+    let covers = (color / 0x100_0000).min(255);
+    let one = |unit: usize| -> usize {
+        if unit == 0 {
+            return 0;
+        }
+        ((color / unit % 256) * covers + (below / unit % 256) * (255 - covers) + 127) / 255
+    };
+    one(65536).saturating_mul(65536).saturating_add(one(256).saturating_mul(256)).saturating_add(one(1))
+}
+
+/// The same, 2 more than 0xRRGGBB, as a paint that covers all.
+#[total]
+pub fn tint(paint: usize, below: usize) -> usize {
+    over(paint, below).saturating_add(2)
+}
+
+/// How bright a color is, from 0 to 255.
+#[total]
+pub fn light(color: usize) -> usize {
+    ((color / 65536 % 256) * 299 + (color / 256 % 256) * 587 + (color % 256) * 114) / 1000
+}
+
+#[total]
+fn apply_size(look: &mut Look, around: Look, name: &[u8], value: &[u8], scale: Scale) {
+    let mut i = 0;
+    for _ in 0..value.len() {
+        let (word, end) = word(value, i);
+        if word.len() == 0 {
+            return;
+        }
+        let size = match word {
+            b"inherit" => Some(around.size),
+            b"xx-small" => Some(9),
+            b"x-small" => Some(10),
+            b"small" => Some(13),
+            b"medium" | b"initial" => Some(16),
+            b"large" => Some(18),
+            b"x-large" => Some(24),
+            b"xx-large" => Some(32),
+            b"xxx-large" => Some(48),
+            b"smaller" => Some(scaled(around.size, 833)),
+            b"larger" => Some(scaled(around.size, 1200)),
+            _ => match length(word, scale) {
+                Some(length) if !length.plain => Some(pixels(length, scale.em)),
+                _ => None,
+            },
+        };
+        if let Some(size) = size {
+            look.size = size.max(6).min(200);
+            // Nobody reads text of no size, which pages use to take away the space between things.
+            if size == 0 {
+                look.size = around.size;
+            }
+            if name == b"font" {
+                look.ratio = 1400;
+                look.bold = false;
+                look.italic = false;
+                if at(value, end) == b'/' {
+                    let (line, _) = crate::value::word(value, end.saturating_add(1));
+                    apply_line(look, line, Scale { em: look.size, ..scale });
+                }
+            }
+            if look.ratio > 0 {
+                look.line = scaled(look.size, look.ratio);
+            }
+            return;
+        }
+        if name != b"font" {
+            return;
+        }
+        i = end;
+    }
+}
+
+#[total]
+fn apply_line(look: &mut Look, value: &[u8], scale: Scale) {
+    if value == b"normal" {
+        look.ratio = 1400;
+    } else if let Some(length) = length(value, scale) {
+        if length.plain {
+            look.ratio = if length.px > 0 { length.px.min(10_000) as usize } else { 1000 };
+        } else {
+            look.ratio = 0;
+            look.line = pixels(length, look.size).min(1000);
+        }
+    }
+    if look.ratio > 0 {
+        look.line = scaled(look.size, look.ratio);
+    }
+}
+
+/// Applies a property that what is inside takes too, and returns whether it was one.
+#[total]
+fn apply_look(look: &mut Look, around: Look, name: &[u8], value: &[u8], scale: Scale) -> bool {
+    let inherits = value == b"inherit";
+    match name {
+        b"color" => {
+            if inherits {
+                look.color = if around.color == 0 { 1 } else { around.color };
+            } else if let Some(color) = color(value) {
+                look.color = paint(color);
+                look.gray = false;
+            }
+        }
+        b"font" | b"font-family" => {
+            let mut i = 0;
+            let mut family = name == b"font-family";
+            if inherits {
+                look.font = around.font;
+                return true;
+            }
+            for _ in 0..value.len() {
+                let (word, end) = word(value, i);
+                if word.len() == 0 {
+                    break;
+                }
+                match word {
+                    b"bold" | b"600" | b"700" | b"800" | b"900" if !family => look.bold = true,
+                    b"italic" | b"oblique" if !family => look.italic = true,
+                    _ => {
+                        if family {
+                            look.font = if is_mono(word) { MONO } else { BODY };
+                            look.chosen = true;
+                            break;
+                        }
+                        // The family comes after the size, and after the line's height if there is one.
+                        let is_weight = word.len() == 3 && at(word, 1) == b'0' && at(word, 2) == b'0';
+                        if (at(word, 0).is_ascii_digit() && !is_weight) || at(word, 0) == b'.' {
+                            family = at(value, end) != b'/';
+                        }
+                    }
+                }
+                i = if at(value, end) == b'/' || at(value, end) == b',' { end.saturating_add(1) } else { end };
+            }
+        }
+        b"font-weight" => {
+            let weight = number(value, 0);
+            look.bold = match weight {
+                Some((weight, _)) => weight >= 600_000,
+                None if inherits => around.bold,
+                None => value == b"bold" || value == b"bolder",
+            };
+        }
+        b"font-style" => look.italic = value == b"italic" || value == b"oblique" || (inherits && around.italic),
+        b"line-height" => {
+            if inherits {
+                look.ratio = around.ratio;
+                look.line = if around.ratio > 0 { scaled(look.size, around.ratio) } else { around.line };
+            } else {
+                apply_line(look, value, scale);
+            }
+        }
+        b"text-align" => {
+            look.align = match value {
+                b"center" | b"-webkit-center" => CENTER,
+                b"right" | b"end" => RIGHT,
+                b"inherit" => around.align,
+                _ => LEFT,
+            };
+        }
+        b"text-transform" => look.upper = value == b"uppercase",
+        b"text-decoration" | b"text-decoration-line" => {
+            let has = |wanted: &[u8]| -> bool {
+                let mut i = 0;
+                for _ in 0..value.len() {
+                    let (word, end) = word(value, i);
+                    if word == wanted {
+                        return true;
+                    }
+                    i = end;
+                }
+                false
+            };
+            look.under = has(b"underline");
+            look.struck = has(b"line-through");
+            look.bare = !look.under;
+        }
+        b"white-space" => {
+            look.raw = value == b"pre" || value == b"pre-wrap" || value == b"break-spaces";
+            look.unbroken = value == b"nowrap";
+        }
+        b"list-style" | b"list-style-type" => look.unmarked = after(value, 0, b"none") > 0,
+        b"-tutu-size" => {
+            let sizes = [10, 13, 16, 18, 24, 32, 48];
+            let (size, _) = number(value, 0).unwrap_or((3000, 0));
+            let size = if at(value, 0) == b'+' || at(value, 0) == b'-' { size.saturating_add(3000) } else { size };
+            let place = (size.max(1000).min(7000) as usize / 1000).saturating_sub(1);
+            if place < 7 {
+                look.size = sizes[place];
+                look.line = scaled(look.size, look.ratio.max(1200));
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+#[total]
+fn is_mono(family: &[u8]) -> bool {
+    for i in 0..family.len() {
+        for name in [b"mono".as_slice(), b"courier", b"consolas", b"menlo"] {
+            if after(family, i, name) > i {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[total]
+pub fn is_field(name: &[u8]) -> bool {
+    match name {
+        b"input" | b"button" | b"select" | b"textarea" => true,
+        _ => false,
+    }
+}
+
+/// The part of `name` after `start`, if it starts with it.
+#[total]
+fn rest<'a>(name: &'a [u8], start: &[u8]) -> Option<&'a [u8]> {
+    let end = after(name, 0, start);
+    if end > 0 { Some(cut(name, end, name.len())) } else { None }
+}
+
+#[total]
+fn apply_shape(
+    shape: &mut Shape,
+    tricks: &mut Tricks,
+    styles: &mut Styles,
+    node: &Node,
+    name: &[u8],
+    value: &[u8],
+    scale: Scale,
+) {
+    if let Some(side) = rest(name, b"margin") {
+        let found = lengths(value, scale);
+        spread(&mut shape.margin, side, &found);
+        shape.strict = shape.strict || side == b"" || side == b"-top" || side == b"-block" || side == b"-block-start";
+        return;
+    }
+    if let Some(side) = rest(name, b"padding") {
+        let mut found = Vec::new();
+        for &length in &lengths(value, scale) {
+            found.push(length.unwrap_or(ZERO));
+        }
+        spread(&mut shape.padding, side, &found);
+        return;
+    }
+    if name == b"border-radius" {
+        if let Some(length) = length(word(value, 0).0, scale) {
+            shape.radius = pixels(length, 200);
+        }
+        return;
+    }
+    if let Some(side) = rest(name, b"border") {
+        apply_border(shape, side, value, scale);
+        return;
+    }
+    if name == b"width" || name == b"max-width" || name == b"min-width" || name == b"flex-basis" || name == b"-tutu-width" {
+        let found = match length(value, scale) {
+            Some(length) if !length.plain || length.px == 0 || name == b"-tutu-width" => Some(Length { plain: false, ..length }),
+            _ => None,
+        };
+        match name {
+            b"max-width" => shape.most = found,
+            b"min-width" => shape.least = found,
+            b"flex-basis" if found.is_none() => {}
+            _ => shape.width = found,
+        }
+        tricks.away = tricks.away || (name == b"width" && found.is_some_and(|l: Length| -> bool { l.part == 0 && l.px <= 1000 }));
+        return;
+    }
+    match name {
+        b"display" => {
+            tricks.gone = value == b"none";
+            let (outer, inner) = match value {
+                b"inline" | b"contents" => (Outer::Inline, Inner::Flow),
+                b"block" | b"list-item" | b"flow-root" => (Outer::Block, Inner::Flow),
+                b"inline-block" => (Outer::Atom, Inner::Flow),
+                b"flex" | b"-webkit-flex" | b"-webkit-box" => (Outer::Block, if shape.inner == Inner::Stack { Inner::Stack } else { Inner::Row }),
+                b"inline-flex" => (Outer::Atom, if shape.inner == Inner::Stack { Inner::Stack } else { Inner::Row }),
+                b"grid" => (Outer::Block, Inner::Grid),
+                b"inline-grid" => (Outer::Atom, Inner::Grid),
+                b"table" if !same(&node.name, b"table") => (Outer::Block, Inner::Flow),
+                _ => (shape.outer, shape.inner),
+            };
+            shape.outer = outer;
+            shape.inner = inner;
+        }
+        b"background" | b"background-color" | b"background-image" => apply_back(shape, name, value),
+        b"background-clip" | b"-webkit-background-clip" => tricks.lettered = value == b"text",
+        b"box-sizing" => shape.whole = value == b"border-box",
+        b"height" | b"min-height" | b"max-height" => {
+            let asked = length(value, scale);
+            if let Some(length) = asked {
+                if name != b"max-height" && length.part == 0 {
+                    shape.height = pixels(length, 0).min(4000);
+                }
+                tricks.folded = tricks.folded || (name != b"min-height" && length.part == 0 && length.px <= 1000);
+            } else if name != b"min-height" {
+                tricks.folded = false;
+            }
+        }
+        b"overflow" | b"overflow-y" => tricks.clips = value == b"hidden" || value == b"clip",
+        b"visibility" => tricks.gone = value == b"hidden" || value == b"collapse" || (tricks.gone && value != b"visible"),
+        b"opacity" => tricks.gone = tricks.gone || number(value, 0).is_some_and(|n: (i64, usize)| -> bool { n.0 <= 0 }),
+        b"position" => tricks.loose = value == b"absolute" || value == b"fixed",
+        b"left" | b"top" | b"right" | b"bottom" | b"text-indent" | b"inset-inline-start" => {
+            tricks.away = tricks.away || length(value, scale).is_some_and(|l: Length| -> bool { l.px <= -500_000 || l.part <= -100_000 });
+        }
+        // Moved by its own size or more, as what waits outside the window is.
+        b"transform" | b"translate" => {
+            for k in 0..value.len() {
+                tricks.away = tricks.away || after(value, k, b"100%") > k;
+            }
+        }
+        b"clip" | b"clip-path" => tricks.away = tricks.away || value != b"auto" && value != b"none",
+        b"float" => {
+            shape.floats = value == b"left" || value == b"right";
+            if shape.floats && (shape.outer == Outer::Block || shape.outer == Outer::Inline) {
+                shape.outer = Outer::Atom;
+            }
+        }
+        b"flex-direction" | b"flex-flow" => {
+            let stacked = after(value, 0, b"column") > 0;
+            shape.inner = if stacked { Inner::Stack } else if shape.inner == Inner::Stack { Inner::Row } else { shape.inner };
+            if name == b"flex-flow" {
+                shape.wraps = after(word(value, word(value, 0).1).0, 0, b"wrap") > 0;
+            }
+        }
+        b"flex-wrap" => shape.wraps = value != b"nowrap",
+        b"flex-grow" => shape.grow = number(value, 0).unwrap_or((0, 0)).0.max(0).min(100_000) as usize,
+        b"flex" => apply_flex(shape, value, scale),
+        b"gap" | b"grid-gap" => {
+            let found = lengths(value, scale);
+            if found.len() > 0 {
+                shape.down = found[0].unwrap_or(ZERO);
+                shape.across = found[found.len() - 1].unwrap_or(ZERO);
+            }
+        }
+        b"column-gap" => shape.across = length(value, scale).unwrap_or(ZERO),
+        b"row-gap" => shape.down = length(value, scale).unwrap_or(ZERO),
+        b"justify-content" => {
+            shape.justify = match value {
+                b"center" => b'c',
+                b"end" | b"flex-end" | b"right" => b'e',
+                b"space-between" => b'b',
+                b"space-around" | b"space-evenly" => b'a',
+                _ => b's',
+            };
+        }
+        b"align-items" => shape.items = placed(value),
+        b"place-items" => shape.items = placed(word(value, 0).0),
+        b"grid-template-columns" => {
+            let tracks = tracks(value, scale);
+            shape.tracks = 0;
+            if tracks.len() > 0 && styles.tracks.len() < SHAPES {
+                styles.tracks.push(tracks);
+                shape.tracks = styles.tracks.len();
+            }
+        }
+        b"grid-column" => {
+            let (first, end) = word(value, 0);
+            let (second, end) = word(value, end.saturating_add(1));
+            let (third, _) = word(value, end);
+            let count = if first == b"span" { second } else if second == b"span" { third } else { b"" };
+            shape.span = if second == b"-1" { 100 } else { pixels(length(count, scale).unwrap_or(ZERO), 0).max(1).min(100) };
+        }
+        _ => {}
+    }
+}
+
+#[total]
+fn placed(value: &[u8]) -> u8 {
+    match value {
+        b"center" => b'c',
+        b"end" | b"flex-end" => b'e',
+        b"start" | b"flex-start" | b"baseline" => b's',
+        _ => b'f',
+    }
+}
+
+/// The lengths of a value, at most four. `auto` is none.
+#[total]
+fn lengths(value: &[u8], scale: Scale) -> Vec<Option<Length>> {
+    let mut found = Vec::new();
+    let mut i = 0;
+    for _ in 0..4 {
+        let (word, end) = word(value, i);
+        if word.len() == 0 {
+            break;
+        }
+        match length(word, scale) {
+            Some(length) => found.push(Some(length)),
+            None if word == b"auto" => found.push(None),
+            None => return Vec::new(),
+        }
+        i = end;
+    }
+    found
+}
+
+/// Gives the sides that `which` names their values, as `margin: 1px 2px` does.
+#[total]
+fn spread<T: Copy>(sides: &mut Sides<T>, which: &[u8], found: &[T]) {
+    if found.len() == 0 {
+        return;
+    }
+    let one = found[0];
+    let two = if found.len() > 1 { found[1] } else { one };
+    match which {
+        b"" => {
+            let bottom = if found.len() > 2 { found[2] } else { one };
+            let left = if found.len() > 3 { found[3] } else { two };
+            *sides = Sides { top: one, right: two, bottom, left };
+        }
+        b"-top" | b"-block-start" => sides.top = one,
+        b"-right" | b"-inline-end" => sides.right = one,
+        b"-bottom" | b"-block-end" => sides.bottom = one,
+        b"-left" | b"-inline-start" => sides.left = one,
+        b"-block" => {
+            sides.top = one;
+            sides.bottom = two;
+        }
+        b"-inline" => {
+            sides.left = one;
+            sides.right = two;
+        }
+        _ => {}
+    }
+}
+
+/// `side` is what follows `border`, as in `-top`, `-color` or `-left-width`.
+#[total]
+fn apply_border(shape: &mut Shape, side: &[u8], value: &[u8], scale: Scale) {
+    let mut end = side.len();
+    let mut part = b'a';
+    for &(name, kind) in &[(b"-width".as_slice(), b'w'), (b"-color", b'c'), (b"-style", b's')] {
+        let start = side.len().saturating_sub(name.len());
+        if cut(side, start, side.len()) == name {
+            part = kind;
+            end = start;
+        }
+    }
+    let mut sides = Sides { top: false, right: false, bottom: false, left: false };
+    spread(&mut sides, cut(side, 0, end), &[true]);
+    // What each side gets, if the value has one for each of them.
+    let mut found = Sides { top: NO_BORDER, right: NO_BORDER, bottom: NO_BORDER, left: NO_BORDER };
+    let mut each = Vec::new();
+    let mut all = NO_BORDER;
+    let mut i = 0;
+    for _ in 0..8 {
+        let (word, next) = word(value, i);
+        if word.len() == 0 {
+            break;
+        }
+        i = next;
+        let mut one = NO_BORDER;
+        match word {
+            b"none" | b"hidden" => {}
+            b"solid" | b"dashed" | b"dotted" | b"double" | b"groove" | b"ridge" | b"inset" | b"outset" => one.shown = true,
+            b"thin" => one.width = 1,
+            b"medium" => {}
+            b"thick" => one.width = 5,
+            _ => match (length(word, scale), color(word)) {
+                (Some(length), _) => one.width = pixels(length, 0).max(if length.px > 0 { 1 } else { 0 }).min(200),
+                (None, Some(color)) => one.color = paint(color),
+                (None, None) => {}
+            },
+        }
+        each.push(one);
+        all.shown = all.shown || one.shown;
+        all.width = if one.width != NO_BORDER.width { one.width } else { all.width };
+        all.color = if one.color != 1 { one.color } else { all.color };
+    }
+    spread(&mut found, b"", &each);
+    let mix = |now: Border, new: Border, chosen: bool| -> Border {
+        if !chosen {
+            return now;
+        }
+        match part {
+            b'w' => Border { width: new.width, ..now },
+            b'c' => Border { color: new.color, ..now },
+            b's' => Border { shown: new.shown, ..now },
+            _ => all,
+        }
+    };
+    shape.border = Sides {
+        top: mix(shape.border.top, found.top, sides.top),
+        right: mix(shape.border.right, found.right, sides.right),
+        bottom: mix(shape.border.bottom, found.bottom, sides.bottom),
+        left: mix(shape.border.left, found.left, sides.left),
+    };
+}
+
+/// Of an image there is only its first color, if it is a gradient.
+#[total]
+fn apply_back(shape: &mut Shape, name: &[u8], value: &[u8]) {
+    let mut found = None;
+    let mut i = 0;
+    for _ in 0..value.len() {
+        let (word, end) = word(value, i);
+        if let Some(color) = color(word) {
+            found = Some(color);
+        } else if found.is_none() {
+            found = gradient(word);
+        }
+        if end >= value.len() {
+            break;
+        }
+        i = if word.len() == 0 || at(value, end) == b',' || at(value, end) == b'/' { end.saturating_add(1) } else { end };
+    }
+    match found {
+        Some(color) => shape.back = if color.1 == 0 { 0 } else { paint(color) },
+        None if name == b"background" => shape.back = 0,
+        None => {}
+    }
+}
+
+#[total]
+fn gradient(value: &[u8]) -> Option<(usize, usize)> {
+    let open = after_gradient(value)?;
+    let mut i = open;
+    for _ in 0..value.len() {
+        let mut end = scan(value, i, value.len(), b" ,)");
+        if let Some(color) = color(cut(value, i, end)) {
+            return Some(color);
+        }
+        end = end.saturating_add(1);
+        if end >= value.len() {
+            return None;
+        }
+        i = end;
+    }
+    None
+}
+
+#[total]
+fn after_gradient(value: &[u8]) -> Option<usize> {
+    for i in 0..value.len().min(40) {
+        let end = after(value, i, b"gradient(");
+        if end > i {
+            return Some(end);
+        }
+    }
+    None
+}
+
+#[total]
+fn apply_flex(shape: &mut Shape, value: &[u8], scale: Scale) {
+    let mut count: usize = 0;
+    let mut i = 0;
+    shape.width = Some(ZERO);
+    for _ in 0..3 {
+        let (word, end) = word(value, i);
+        if word.len() == 0 {
+            break;
+        }
+        match length(word, scale) {
+            Some(length) if length.plain && count < 2 => {
+                if count == 0 {
+                    shape.grow = if length.px > 0 { length.px.min(100_000) as usize } else { 0 };
+                }
+                count = count.saturating_add(1);
+            }
+            Some(length) => shape.width = Some(length),
+            None => {
+                shape.width = None;
+                if word == b"auto" && count == 0 {
+                    shape.grow = 1000;
+                }
+            }
+        }
+        i = end;
+    }
+}
+
+/// The columns of a grid.
+#[total]
+fn tracks(value: &[u8], scale: Scale) -> Vec<Track> {
+    let mut tracks = Vec::new();
+    let mut i = 0;
+    for _ in 0..value.len() {
+        let (one, end) = word(value, i);
+        if one.len() == 0 {
+            break;
+        }
+        i = end;
+        let Some(inner) = rest(one, b"repeat(") else {
+            if let Some(track) = track(one, scale) {
+                tracks.push(track);
+            }
+            continue;
+        };
+        let (count, mut k) = word(inner, 0);
+        k = k.saturating_add(1);
+        let first = tracks.len();
+        for _ in 0..inner.len() {
+            let to = scan(inner, blanks(inner, k, inner.len()), inner.len(), b" )");
+            if let Some(track) = track(cut(inner, blanks(inner, k, inner.len()), to), scale) {
+                tracks.push(track);
+            }
+            k = to;
+            if k >= inner.len() || at(inner, k) == b')' {
+                break;
+            }
+        }
+        let last = tracks.len();
+        match number(count, 0) {
+            Some((count, _)) => {
+                for _ in 1..(count / 1000).max(1).min(24) {
+                    for k in first..last {
+                        if k < tracks.len() && tracks.len() < 48 {
+                            let track = tracks[k];
+                            tracks.push(track);
+                        }
+                    }
+                }
+            }
+            None => {
+                for k in first..last {
+                    if k < tracks.len() {
+                        tracks[k].fits = true;
+                    }
+                }
+            }
+        }
+    }
+    tracks
+}
+
+#[total]
+fn track(text: &[u8], scale: Scale) -> Option<Track> {
+    if let Some(inner) = rest(text, b"minmax(") {
+        let (least, end) = word(inner, 0);
+        let from = blanks(inner, end.saturating_add(1), inner.len());
+        let to = scan(inner, from, inner.len(), b")");
+        let length = length(least, scale).unwrap_or(ZERO);
+        let share = shared(cut(inner, from, to));
+        return Some(Track { length, share: share.max(if share == 0 && length.px == 0 { 1000 } else { 0 }), auto: false, fits: false });
+    }
+    let share = shared(text);
+    if share > 0 {
+        return Some(Track { length: ZERO, share, auto: false, fits: false });
+    }
+    if text == b"auto" || text == b"min-content" || text == b"max-content" || rest(text, b"fit-content(").is_some() {
+        return Some(Track { length: ZERO, share: 0, auto: true, fits: false });
+    }
+    Some(Track { length: length(text, scale)?, share: 0, auto: false, fits: false })
+}
+
+/// The number before `fr`, in thousandths, or 0.
+#[total]
+fn shared(text: &[u8]) -> usize {
+    match number(text, 0) {
+        Some((share, end)) if share > 0 && after(text, end, b"fr") > end => share.min(100_000) as usize,
+        _ => 0,
+    }
+}

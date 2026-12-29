@@ -1,0 +1,25 @@
+-- Lemmas for the goals of `tokens`. proofs/Lib.antt imports them from Rattle.texto.crate.proofs.Tokens
+-- and lists them in the default tactic's rule set:
+--   pub ruleset default_tactic = (auto, all_name-push, all_good-push, name-lower, letter-lower)
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Text.Char use is_ascii_alphabetic, to_ascii_lowercase
+from Rattle.texto.specs.Tokens use all_good, all_name, good, name_byte, name_char
+from Rattle.texto.types use tokens-Token as Token
+
+pub all_name-push : (bytes : List ℕ) (b : ℕ) → all_name (bytes ++ [ b ]) ≡ (all_name bytes && name_byte b)
+all_name-push [] b = grind
+all_name-push (x ∷ rest) b = grind (all_name-push rest b)
+
+pub all_good-push : (tokens : List Token) (t : Token) → all_good (tokens ++ [ t ]) ≡ (all_good tokens && good t)
+all_good-push [] t = grind
+all_good-push (x ∷ rest) t = grind (all_good-push rest t)
+
+pub name-lower : (b : ℕ) → name_char b ≡ true → name_byte (to_ascii_lowercase b) ≡ true
+name-lower b is = grind
+
+pub letter-lower : (b : ℕ) → is_ascii_alphabetic b ≡ true → name_byte (to_ascii_lowercase b) ≡ true
+letter-lower b is = name-lower b grind

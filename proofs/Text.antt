@@ -1,0 +1,213 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Text ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_end, at_front, at_take
+from Rattle.texto.crate.needs use
+    text-push_children-loop-k-preserved-goal, text-step-push_children-requires-goal,
+    text-step-returns-then-is_hidden-goal, text-step-returns-then-leaving-goal,
+    text-visible_text-returns-clause-double-goal, text-visible_text-returns-clause-harmless-goal,
+    text-visible_text-returns-clause-leading-goal
+from Rattle.texto.specs.Text use
+    Below, Harmless, NoDoubleSpace, NoLeadingSpace, Tidy, Waiting, blank, clean, control, fits, is_gap, last_or,
+    late_control
+from native.Bool use eqb-eq-false_iff
+from native.List use get_elem?, length-append, length-take
+from native.Nat use min-le_left
+from std.Bool use and-true, and_assoc, false≢true, true≢false
+from std.Option use none-ne-some, some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- The output's bytes
+
+pub last-push : (d b : ℕ) (xs : List ℕ) → last_or d (xs ++ [ b ]) ≡ b
+last-push d b [] = refl
+last-push d b (x ∷ xs) = last-push x b xs
+
+pub last-default : (d e : ℕ) (xs : List ℕ) → 0 < length xs → last_or d xs ≡ last_or e xs
+last-default d e [] long = absurd omega
+last-default d e (x ∷ xs) _ = refl
+
+pub blank-space : (b : ℕ) → blank b ≡ false → b ≢ 32
+blank-space b e = λ same. true≢false (subst (λ y. blank y ≡ false) same e)
+
+pub clean-push : (p b : ℕ) (xs : List ℕ) → clean p (xs ++ [ b ]) ≡ (clean p xs && fits (last_or p xs) b)
+clean-push p b [] = and-true (fits p b)
+clean-push p b (x ∷ xs) =
+    ap (λ rest. fits p x && rest) (clean-push x b xs) ∙ sym (and_assoc (fits p x) (clean x xs) (fits (last_or x xs) b))
+
+pub tidy-nil : Tidy []
+tidy-nil = (refl, (eqb-eq-false_iff 0 32).0 refl)
+
+pub tidy-push : (xs : List ℕ) (b : ℕ) → Tidy xs → fits (last_or 32 xs) b ≡ true → b ≢ 32 → Tidy (xs ++ [ b ])
+tidy-push xs b tidy good word =
+    (rw (clean-push 32 b xs, tidy.0, good) refl, rw (last-push 0 b xs) word)
+
+fits-first : (b : ℕ) → blank b ≡ false → fits 32 b ≡ true
+fits-first b word = grind
+
+fits-gap : (last gap : ℕ) → last ≢ 32 → is_gap gap ≡ true → gap ≢ 0 → fits last gap ≡ true
+fits-gap last gap ends between some = grind
+
+fits-after_gap : (gap b : ℕ) → is_gap gap ≡ true → blank b ≡ false → fits gap b ≡ true
+fits-after_gap gap b between word = grind
+
+fits-word : (last b : ℕ) → blank b ≡ false → late_control last b ≡ false → fits last b ≡ true
+fits-word last b word early = grind
+
+-- The first word.
+pub tidy-first : (b : ℕ) → blank b ≡ false → Tidy ([] ++ [ b ])
+tidy-first b word = tidy-push [] b tidy-nil (fits-first b word) (blank-space b word)
+
+-- A byte right after another.
+pub tidy-word : (xs : List ℕ) (b : ℕ) → Tidy xs → 0 < length xs → blank b ≡ false → late_control (last_or 0 xs) b ≡ false
+    → Tidy (xs ++ [ b ])
+tidy-word xs b tidy long word early =
+    tidy-push xs b tidy
+      (fits-word (last_or 32 xs) b word (subst (λ l. late_control l b ≡ false) (last-default 0 32 xs long) early))
+      (blank-space b word)
+
+-- A gap may go between a word that is there and a new one.
+pub tidy-gap : (xs : List ℕ) (gap b : ℕ) → Tidy xs → 0 < length xs → is_gap gap ≡ true → gap ≢ 0 → blank b ≡ false
+    → Tidy ((xs ++ [ gap ]) ++ [ b ])
+tidy-gap xs gap b tidy long between some word =
+    let ends : last_or 32 xs ≢ 32 = rw (last-default 32 0 xs long) tidy.1 in
+    let first : fits (last_or 32 xs) gap ≡ true = fits-gap (last_or 32 xs) gap ends between some in
+    let second : fits gap b ≡ true = fits-after_gap gap b between word in
+    ( rw (clean-push 32 b (xs ++ [ gap ]), clean-push 32 gap xs, tidy.0, first, last-push 32 gap xs, second) refl
+    , rw (last-push 0 b (xs ++ [ gap ])) (blank-space b word) )
+
+pub last-at : (d : ℕ) (xs : List ℕ) (i b : ℕ) → get_elem? xs i ≡ Some b → length xs ≡ suc i → last_or d xs ≡ b
+last-at d [] i b here _ = absurd (none-ne-some b here)
+last-at d (x ∷ []) zero b here _ = some-injective x b here
+last-at d (x ∷ []) (suc i) b here _ = absurd (none-ne-some b here)
+last-at d (x ∷ (y ∷ rest)) zero b _ size = absurd omega
+last-at d (x ∷ (y ∷ rest)) (suc i) b here size = last-at x (y ∷ rest) i b here omega
+
+pub tidy-leading : (xs : List ℕ) → Tidy xs → NoLeadingSpace xs
+tidy-leading [] _ = none-ne-some 32
+tidy-leading (x ∷ rest) tidy = λ here.
+    let same : x ≡ 32 = some-injective x 32 here in
+    false≢true (subst (λ y. (fits 32 y && clean y rest) ≡ true) same tidy.0)
+
+and-right : (a b : Bool) → (a && b) ≡ true → b ≡ true
+and-right true b e = e
+and-right false b e = absurd (false≢true e)
+
+and-left : (a b : Bool) → (a && b) ≡ true → a ≡ true
+and-left true b e = refl
+and-left false b e = absurd (false≢true e)
+
+-- Each byte fits the one before it.
+fits-at : (p : ℕ) (xs : List ℕ) (i b : ℕ) → clean p xs ≡ true → get_elem? xs i ≡ Some b → (a : ℕ) × (fits a b ≡ true)
+fits-at p [] i b _ here = absurd (none-ne-some b here)
+fits-at p (x ∷ rest) zero b walk here =
+    (p, subst (λ y. fits p y ≡ true) (some-injective x b here) (and-left (fits p x) (clean x rest) walk))
+fits-at p (x ∷ rest) (suc i) b walk here = fits-at x rest i b (and-right (fits p x) (clean x rest) walk) here
+
+fits-next : (p : ℕ) (xs : List ℕ) (i b c : ℕ)
+    → clean p xs ≡ true → get_elem? xs i ≡ Some b → get_elem? xs (suc i) ≡ Some c → fits b c ≡ true
+fits-next p [] i b c _ here _ = absurd (none-ne-some b here)
+fits-next p (x ∷ []) zero b c _ _ next = absurd (none-ne-some c next)
+fits-next p (x ∷ (y ∷ rest)) zero b c walk here next =
+    let tail : (fits x y && clean y rest) ≡ true = and-right (fits p x) (clean x (y ∷ rest)) walk in
+    let both : fits x c ≡ true = subst (λ v. fits x v ≡ true) (some-injective y c next) (and-left (fits x y) (clean y rest) tail) in
+    subst (λ v. fits v c ≡ true) (some-injective x b here) both
+fits-next p (x ∷ rest) (suc i) b c walk here next = fits-next x rest i b c (and-right (fits p x) (clean x rest) walk) here next
+
+fits-control : (a b : ℕ) → fits a b ≡ true → control b ≡ false
+fits-control a b good = grind
+
+fits-late : (a b : ℕ) → fits a b ≡ true → late_control a b ≡ false
+fits-late a b good = grind
+
+pub tidy-double : (xs : List ℕ) → Tidy xs → NoDoubleSpace xs
+tidy-double xs tidy = λ i here next. false≢true (fits-next 32 xs i 32 32 tidy.0 here next)
+
+pub tidy-harmless : (xs : List ℕ) → Tidy xs → Harmless xs
+tidy-harmless xs tidy = λ i b here.
+    ( (let before = fits-at 32 xs i b tidy.0 here in fits-control before.0 b before.1)
+    , λ c next. fits-late b c (fits-next 32 xs i b c tidy.0 here next) )
+
+-- ---- The visits
+
+pub waiting-nil : (limit : ℕ) → Waiting [] limit
+waiting-nil limit = λ j visit here. absurd (none-ne-some visit here)
+
+pub waiting-push : (visits : List (ℕ × Bool)) (visit : ℕ × Bool) (limit : ℕ)
+    → Waiting visits limit → visit.0 < limit → Waiting (visits ++ [ visit ]) limit
+waiting-push visits visit limit old below = λ j other here.
+    let inside : j < length (visits ++ [ visit ]) = at_bound (visits ++ [ visit ]) j here in
+    let cases : (j < length visits) ⊎ (j ≡ length visits) = omega (inside, length-append visits [ visit ]) in
+    elim cases [
+      | inl front ↦ old j other (sym (at_front visits [ visit ] j front) ∙ here)
+      | inr last ↦
+          let there : get_elem? (visits ++ [ visit ]) (length visits) ≡ Some other =
+            subst (λ k. get_elem? (visits ++ [ visit ]) k ≡ Some other) last here in
+          let same : visit ≡ other = some-injective visit other (sym (at_end visits visit) ∙ there) in
+          subst (λ v. v.0 < limit) same below
+    ]
+
+pub waiting-take : (visits : List (ℕ × Bool)) (n limit : ℕ) → Waiting visits limit → Waiting (take n visits) limit
+waiting-take visits n limit old = λ j other here.
+    let inside : j < length (take n visits) = at_bound (take n visits) j here in
+    let short : j < n = omega (inside, length-take n visits, min-le_left n (length visits)) in
+    old j other (sym (at_take visits n j short) ∙ here)
+
+-- What `node` says of a node's children, as `push_children` asks it.
+pub below-children : (children : List ℕ) (i size : ℕ)
+    → ((j c : ℕ) → get_elem? children j ≡ Some c → (i < c) × (c < size)) → Below children size
+below-children children i size after = λ j c here. (after j c here).1
+
+pub ruleset text-default_tactic =
+    (auto, below-children, blank-space, waiting-nil, waiting-push, waiting-take, tidy-nil, tidy-first, tidy-word, tidy-gap,
+     last-at)
+
+-- ---- Answers
+
+pub text-visible_text-returns-clause-leading {𝓁} : text-visible_text-returns-clause-leading-goal {𝓁}
+text-visible_text-returns-clause-leading known = tidy-leading _ known.walk.invariant.1
+
+pub text-visible_text-returns-clause-double {𝓁} : text-visible_text-returns-clause-double-goal {𝓁}
+text-visible_text-returns-clause-double known = tidy-double _ known.walk.invariant.1
+
+pub text-visible_text-returns-clause-harmless {𝓁} : text-visible_text-returns-clause-harmless-goal {𝓁}
+text-visible_text-returns-clause-harmless known = tidy-harmless _ known.walk.invariant.1
+
+pub text-step-returns-then-leaving {𝓁} : text-step-returns-then-leaving-goal {𝓁}
+text-step-returns-then-leaving known =
+    let n = length known.args.doc.now.nodes in
+    ( subst (λ v. Waiting v n) (sym (known.end-visits ∙ known.pop-at.ensures.rest)) (waiting-take _ _ n known.requires.unnamed-1.0)
+    , subst Tidy (sym known.end-out) known.requires.unnamed-1.1 )
+
+pub text-step-returns-then-is_hidden {𝓁} : text-step-returns-then-is_hidden-goal {𝓁}
+text-step-returns-then-is_hidden known =
+    let n = length known.args.doc.now.nodes in
+    ( subst (λ v. Waiting v n) (sym (known.end-visits ∙ known.pop-at.ensures.rest)) (waiting-take _ _ n known.requires.unnamed-1.0)
+    , subst Tidy (sym known.end-out) known.requires.unnamed-1.1 )
+
+pub text-step-push_children-requires {𝓁} : text-step-push_children-requires-goal {𝓁}
+text-step-push_children-requires known =
+    let n = length known.args.doc.now.nodes in
+    let popped : Waiting known.borrow-pop.new n =
+        subst (λ v. Waiting v n) (sym known.pop-at.ensures.rest) (waiting-take _ _ n known.requires.unnamed-1.0) in
+    let inside : known.in-Some.field-0.0 < n = at_bound _ _ known.node-node.ensures.value in
+    let pushed : Waiting known.borrow-push.new n =
+        subst (λ v. Waiting v n) (sym known.push.ensures.value) (waiting-push _ _ n popped inside) in
+    let below : Below known.deref-3.result.now n =
+        subst (λ c. Below c n) (sym known.deref-3.ensures.value) (below-children _ _ n known.node-node.ensures.children) in
+    subst (λ m. Waiting known.borrow-push.new m × Below known.deref-3.result.now m) (sym known.len.ensures.value)
+      (pushed, below)
+
+pub text-push_children-loop-k-preserved {𝓁} : text-push_children-loop-k-preserved-goal {𝓁}
+text-push_children-loop-k-preserved known =
+    let inv = known.loop-k.invariant in
+    let inside : known.element-children.value < known.args.size = inv.2 _ _ known.element-children.is in
+    ( omega only (known.k.is, inv.0, known.loop-k-test.is)
+    , subst (λ v. Waiting v known.args.size) (sym known.push.ensures.value) (waiting-push _ _ _ inv.1 inside)
+    , inv.2 )

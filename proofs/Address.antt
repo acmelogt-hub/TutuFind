@@ -1,0 +1,21 @@
+-- The lemma that the goals of `address` need.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.texto.specs.Address use all_plain, begins, is_plain, is_url
+
+pub all_plain-push : (url : List ℕ) (b : ℕ) → all_plain (url ++ [ b ]) ≡ (all_plain url && is_plain b)
+all_plain-push [] b = grind
+all_plain-push (x ∷ rest) b = grind (all_plain-push rest b)
+
+begins-push : (start url : List ℕ) (b : ℕ) → begins start url ≡ true → begins start (url ++ [ b ]) ≡ true
+begins-push [] url b _ = refl
+begins-push (p ∷ ps) [] b begun = grind
+begins-push (p ∷ ps) (x ∷ rest) b begun = grind (begins-push ps rest b)
+
+pub url-push : (url : List ℕ) (b : ℕ) → is_url url ≡ true → is_plain b ≡ true → is_url (url ++ [ b ]) ≡ true
+url-push url b good plain =
+    grind (all_plain-push url b, begins-push [ 104, 116, 116, 112, 58, 47, 47 ] url b,
+      begins-push [ 104, 116, 116, 112, 115, 58, 47, 47 ] url b)

@@ -1,0 +1,110 @@
+//! The characters that a page writes in other ways: as entities, or in an encoding older than UTF-8.
+
+ghost { from Rattle.core.specs.Text.Utf8 use IsUtf8 };
+
+/// Bytes that aren't UTF-8 are read as windows-1252, which holds ISO-8859-1. If there are more of those than characters
+/// beyond ASCII, the whole page is in it, and what looks like UTF-8 is there by chance.
+#[total]
+pub fn decode(page: &[u8]) -> String
+    ensures kept { IsUtf8 page.now → result ≡ page.now }
+{
+    let mut text = String::new();
+    if let Ok(whole) = str::from_utf8(page) {
+        text.push_str(whole);
+        return text;
+    }
+    let mut good: usize = 0;
+    let mut bad: usize = 0;
+    for chunk in page.utf8_chunks() {
+        text.push_str(chunk.valid());
+        for &byte in chunk.valid().as_bytes() {
+            if byte >= 0xc0 {
+                good = good.saturating_add(1);
+            }
+        }
+        for &byte in chunk.invalid() {
+            text.push(from_1252(byte));
+            bad = bad.saturating_add(1);
+        }
+    }
+    if bad > good {
+        text = String::new();
+        for &byte in page {
+            text.push(from_1252(byte));
+        }
+    }
+    text
+}
+
+/// The character with this number, as browsers read `&#146;`: up to 255 the number is a byte of windows-1252.
+#[total]
+pub fn numbered(code: u32) -> char {
+    if code < 256 { from_1252(code as u8) } else { char::from_u32(code).unwrap_or('\u{fffd}') }
+}
+
+#[total]
+pub fn named(name: &[u8]) -> Option<char> {
+    for &(known, character) in NAMES {
+        if known == name {
+            return Some(character);
+        }
+    }
+    None
+}
+
+#[total]
+fn from_1252(byte: u8) -> char {
+    if 0x80 <= byte && byte < 0xa0 { FROM_0X80[(byte - 0x80) as usize] } else { byte as char }
+}
+
+/// From 0xa0 on, windows-1252 is Unicode. Five bytes stand for nothing.
+const FROM_0X80: &[char; 32] = &[
+    '€', '\u{fffd}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{fffd}', 'Ž', '\u{fffd}',
+    '\u{fffd}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{fffd}', 'ž', 'Ÿ',
+];
+
+/// The entities of HTML 4, and those of HTML 5 for the marks of HTML itself.
+const NAMES: &[(&[u8], char)] = &[
+    (b"QUOT", '"'), (b"quot", '"'), (b"AMP", '&'), (b"amp", '&'), (b"apos", '\''), (b"LT", '<'), (b"lt", '<'),
+    (b"GT", '>'), (b"gt", '>'), (b"nbsp", '\u{a0}'), (b"iexcl", '¡'), (b"cent", '¢'), (b"pound", '£'),
+    (b"curren", '¤'), (b"yen", '¥'), (b"brvbar", '¦'), (b"sect", '§'), (b"uml", '¨'), (b"copy", '©'), (b"ordf", 'ª'),
+    (b"laquo", '«'), (b"not", '¬'), (b"shy", '\u{ad}'), (b"reg", '®'), (b"macr", '¯'), (b"deg", '°'),
+    (b"plusmn", '±'), (b"sup2", '²'), (b"sup3", '³'), (b"acute", '´'), (b"micro", 'µ'), (b"para", '¶'),
+    (b"middot", '·'), (b"cedil", '¸'), (b"sup1", '¹'), (b"ordm", 'º'), (b"raquo", '»'), (b"frac14", '¼'),
+    (b"frac12", '½'), (b"frac34", '¾'), (b"iquest", '¿'), (b"Agrave", 'À'), (b"Aacute", 'Á'), (b"Acirc", 'Â'),
+    (b"Atilde", 'Ã'), (b"Auml", 'Ä'), (b"Aring", 'Å'), (b"AElig", 'Æ'), (b"Ccedil", 'Ç'), (b"Egrave", 'È'),
+    (b"Eacute", 'É'), (b"Ecirc", 'Ê'), (b"Euml", 'Ë'), (b"Igrave", 'Ì'), (b"Iacute", 'Í'), (b"Icirc", 'Î'),
+    (b"Iuml", 'Ï'), (b"ETH", 'Ð'), (b"Ntilde", 'Ñ'), (b"Ograve", 'Ò'), (b"Oacute", 'Ó'), (b"Ocirc", 'Ô'),
+    (b"Otilde", 'Õ'), (b"Ouml", 'Ö'), (b"times", '×'), (b"Oslash", 'Ø'), (b"Ugrave", 'Ù'), (b"Uacute", 'Ú'),
+    (b"Ucirc", 'Û'), (b"Uuml", 'Ü'), (b"Yacute", 'Ý'), (b"THORN", 'Þ'), (b"szlig", 'ß'), (b"agrave", 'à'),
+    (b"aacute", 'á'), (b"acirc", 'â'), (b"atilde", 'ã'), (b"auml", 'ä'), (b"aring", 'å'), (b"aelig", 'æ'),
+    (b"ccedil", 'ç'), (b"egrave", 'è'), (b"eacute", 'é'), (b"ecirc", 'ê'), (b"euml", 'ë'), (b"igrave", 'ì'),
+    (b"iacute", 'í'), (b"icirc", 'î'), (b"iuml", 'ï'), (b"eth", 'ð'), (b"ntilde", 'ñ'), (b"ograve", 'ò'),
+    (b"oacute", 'ó'), (b"ocirc", 'ô'), (b"otilde", 'õ'), (b"ouml", 'ö'), (b"divide", '÷'), (b"oslash", 'ø'),
+    (b"ugrave", 'ù'), (b"uacute", 'ú'), (b"ucirc", 'û'), (b"uuml", 'ü'), (b"yacute", 'ý'), (b"thorn", 'þ'),
+    (b"yuml", 'ÿ'), (b"OElig", 'Œ'), (b"oelig", 'œ'), (b"Scaron", 'Š'), (b"scaron", 'š'), (b"Yuml", 'Ÿ'),
+    (b"fnof", 'ƒ'), (b"circ", 'ˆ'), (b"tilde", '˜'), (b"Alpha", 'Α'), (b"Beta", 'Β'), (b"Gamma", 'Γ'),
+    (b"Delta", 'Δ'), (b"Epsilon", 'Ε'), (b"Zeta", 'Ζ'), (b"Eta", 'Η'), (b"Theta", 'Θ'), (b"Iota", 'Ι'),
+    (b"Kappa", 'Κ'), (b"Lambda", 'Λ'), (b"Mu", 'Μ'), (b"Nu", 'Ν'), (b"Xi", 'Ξ'), (b"Omicron", 'Ο'), (b"Pi", 'Π'),
+    (b"Rho", 'Ρ'), (b"Sigma", 'Σ'), (b"Tau", 'Τ'), (b"Upsilon", 'Υ'), (b"Phi", 'Φ'), (b"Chi", 'Χ'), (b"Psi", 'Ψ'),
+    (b"Omega", 'Ω'), (b"alpha", 'α'), (b"beta", 'β'), (b"gamma", 'γ'), (b"delta", 'δ'), (b"epsilon", 'ε'),
+    (b"zeta", 'ζ'), (b"eta", 'η'), (b"theta", 'θ'), (b"iota", 'ι'), (b"kappa", 'κ'), (b"lambda", 'λ'), (b"mu", 'μ'),
+    (b"nu", 'ν'), (b"xi", 'ξ'), (b"omicron", 'ο'), (b"pi", 'π'), (b"rho", 'ρ'), (b"sigmaf", 'ς'), (b"sigma", 'σ'),
+    (b"tau", 'τ'), (b"upsilon", 'υ'), (b"phi", 'φ'), (b"chi", 'χ'), (b"psi", 'ψ'), (b"omega", 'ω'),
+    (b"thetasym", 'ϑ'), (b"upsih", 'ϒ'), (b"piv", 'ϖ'), (b"ensp", '\u{2002}'), (b"emsp", '\u{2003}'),
+    (b"thinsp", '\u{2009}'), (b"zwnj", '\u{200c}'), (b"zwj", '\u{200d}'), (b"lrm", '\u{200e}'), (b"rlm", '\u{200f}'),
+    (b"ndash", '–'), (b"mdash", '—'), (b"lsquo", '‘'), (b"rsquo", '’'), (b"sbquo", '‚'), (b"ldquo", '“'),
+    (b"rdquo", '”'), (b"bdquo", '„'), (b"dagger", '†'), (b"Dagger", '‡'), (b"bull", '•'), (b"hellip", '…'),
+    (b"permil", '‰'), (b"prime", '′'), (b"Prime", '″'), (b"lsaquo", '‹'), (b"rsaquo", '›'), (b"oline", '‾'),
+    (b"frasl", '⁄'), (b"euro", '€'), (b"image", 'ℑ'), (b"weierp", '℘'), (b"real", 'ℜ'), (b"trade", '™'),
+    (b"alefsym", 'ℵ'), (b"larr", '←'), (b"uarr", '↑'), (b"rarr", '→'), (b"darr", '↓'), (b"harr", '↔'),
+    (b"crarr", '↵'), (b"lArr", '⇐'), (b"uArr", '⇑'), (b"rArr", '⇒'), (b"dArr", '⇓'), (b"hArr", '⇔'), (b"forall", '∀'),
+    (b"part", '∂'), (b"exist", '∃'), (b"empty", '∅'), (b"nabla", '∇'), (b"isin", '∈'), (b"notin", '∉'), (b"ni", '∋'),
+    (b"prod", '∏'), (b"sum", '∑'), (b"minus", '−'), (b"lowast", '∗'), (b"radic", '√'), (b"prop", '∝'),
+    (b"infin", '∞'), (b"ang", '∠'), (b"and", '∧'), (b"or", '∨'), (b"cap", '∩'), (b"cup", '∪'), (b"int", '∫'),
+    (b"there4", '∴'), (b"sim", '∼'), (b"cong", '≅'), (b"asymp", '≈'), (b"ne", '≠'), (b"equiv", '≡'), (b"le", '≤'),
+    (b"ge", '≥'), (b"sub", '⊂'), (b"sup", '⊃'), (b"nsub", '⊄'), (b"sube", '⊆'), (b"supe", '⊇'), (b"oplus", '⊕'),
+    (b"otimes", '⊗'), (b"perp", '⊥'), (b"sdot", '⋅'), (b"lceil", '⌈'), (b"rceil", '⌉'), (b"lfloor", '⌊'),
+    (b"rfloor", '⌋'), (b"lang", '〈'), (b"rang", '〉'), (b"loz", '◊'), (b"spades", '♠'), (b"clubs", '♣'),
+    (b"hearts", '♥'), (b"diams", '♦'),
+];

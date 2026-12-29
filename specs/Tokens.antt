@@ -1,0 +1,32 @@
+-- What `tokens::tokenize` promises of its tokens.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Text.Char use is_ascii_digit, is_ascii_lowercase, is_ascii_alphanumeric
+from Rattle.texto.types use End, Start, Text, tokens-Token as Token
+
+-- A byte that may be in a tag's name as written.
+abbrev pub name_char : ℕ → Bool
+name_char b = is_ascii_alphanumeric b || eqb b 45
+
+-- A byte that may be in a name once it is lowercase: a to z, 0 to 9 or `-`.
+abbrev pub name_byte : ℕ → Bool
+name_byte b = (is_ascii_lowercase b || is_ascii_digit b) || eqb b 45
+
+abbrev pub all_name : List ℕ → Bool
+all_name [] = true
+all_name (b ∷ rest) = name_byte b && all_name rest
+
+abbrev pub is_name : List ℕ → Bool
+is_name bytes = ltb 0 (length bytes) && all_name bytes
+
+abbrev pub good : Token → Bool
+good (Start name _) = is_name name
+good (End name) = is_name name
+good (Text bytes) = ltb 0 (length bytes)
+
+abbrev pub all_good : List Token → Bool
+all_good [] = true
+all_good (token ∷ rest) = good token && all_good rest

@@ -1,0 +1,8 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# Raíz: src/main.rt (por defecto). Los módulos están en INTERFACES.md.
+# Toma solo src/**, specs/**/*.antt y proofs/**/*.antt.
+rattle_binary(
+    name = "texto",
+    deps = ["@rattle//library/std"],
+)

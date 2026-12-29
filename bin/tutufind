@@ -1,0 +1,12 @@
+#!/bin/sh
+# tutufind DIRECCION: muestra el texto de una página web.
+# Rattle no puede lanzar programas, así que este guion pone curl entre las dos mitades de `texto`.
+# La dirección le llega a curl ya validada y por --config: nunca es un argumento suyo.
+aqui=$(dirname -- "$(readlink -f -- "$0")")
+pedido=$("$aqui/texto" --direccion "${1-}") || exit
+printf '%s\n' "$pedido" |
+    curl --disable --globoff --silent --location --max-redirs 10 \
+        --proto '=http,https' --proto-redir '=http,https' \
+        --connect-timeout 10 --max-time 30 --max-filesize 10000000 \
+        --write-out '\n%{url_effective}\n%{exitcode} %{http_code} %{content_type}' --config - |
+    "$aqui/texto" --pagina

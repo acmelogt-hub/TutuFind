@@ -1,0 +1,325 @@
+-- The loop invariants and measures of each source file.
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.texto.crate.given use
+    address-find-given, address-parse-given, address-resolve-given, address-search-given, address-trimmed-given,
+    answer-line_break-given, answer-number-given,
+    layout-add_raw-given, layout-forward-given, layout-add_text-given, layout-append-given, layout-character-given, layout-cleaned-given,
+    layout-lay_out-given, layout-ask_sheets-given, layout-mark-given, layout-measure-given, layout-push_children-given, layout-put-given,
+    layout-word_end-given,
+    layout-squeezed-given, layout-kept_lines-given, layout-number_of-given, layout-text_size-given,
+    layout-take-given, layout-sizes-given, layout-field-given, address-fill-given, tokens-attribute-given, tokens-blanks-given, tokens-closing-given, tokens-decode-given,
+    tokens-until-given, tree-still_open-given,
+    text-add_text-given, text-push_children-given, text-visible_text-given, tokens-copy-given, tokens-name-given, tokens-number-given, tokens-past-given,
+    tokens-raw_end-given, tokens-read_name-given, tokens-skip-given, tokens-tag_end-given, tokens-tokenize-given,
+    tree-build-given
+from Rattle.texto.specs.Address use all_plain, is_url
+from Rattle.texto.specs.Text use Below, Tidy, Waiting, is_gap
+from Rattle.texto.specs.Layout use Good, Waiting as Visiting, all_shown
+from Rattle.texto.specs.Tokens use all_good, all_name
+from Rattle.texto.specs.Tree use Formed, Within
+
+-- ---- tokens
+
+abbrev pub tokens-tokenize {𝓁} : tokens-tokenize-given {𝓁, _}
+tokens-tokenize = record {
+  loop-i = λ now. (now.i ≤ length now.input.now) × (all_good now.tokens ≡ true);
+  loop-i-measure = λ now. length now.input - now.i;
+}
+
+abbrev pub tokens-read_name {𝓁} : tokens-read_name-given {𝓁, _}
+tokens-read_name = record {
+  loop-i = λ now.
+      (now.start ≤ now.i) × (now.i ≤ length now.input.now) × (all_name now.name.old ≡ true)
+      × (length now.args.name.old ≤ length now.name.old);
+  loop-i-measure = λ now. length now.input - now.i;
+}
+
+abbrev pub tokens-tag_end {𝓁} : tokens-tag_end-given {𝓁, _}
+tokens-tag_end = record {
+  loop-i = λ now. (now.start ≤ now.i) × (now.i ≤ length now.input.now);
+  loop-i-measure = λ now. length now.input - now.i;
+}
+
+abbrev pub tokens-past {𝓁} : tokens-past-given {𝓁, _}
+tokens-past = record {
+  loop-i = λ now. (now.start ≤ now.i) × (now.i ≤ length now.input.now);
+  loop-i-measure = λ now. length now.input - now.i;
+}
+
+abbrev pub tokens-raw_end {𝓁} : tokens-raw_end-given {𝓁, _}
+tokens-raw_end = record {
+  loop-i = λ now. (now.start ≤ now.i) × (now.i ≤ length now.input.now);
+  loop-i-measure = λ now. length now.input - now.i;
+}
+
+abbrev pub tokens-number {𝓁} : tokens-number-given {𝓁, _}
+tokens-number = record {
+  loop-i = λ now. (now.first ≤ now.i) × (now.i ≤ length now.input.now);
+  loop-i-measure = λ now. length now.input - now.i;
+}
+
+abbrev pub tokens-name {𝓁} : tokens-name-given {𝓁, _}
+tokens-name = record {
+  loop-i = λ now. (now.start ≤ now.i) × (now.i ≤ length now.input.now);
+  loop-i-measure = λ now. length now.input - now.i;
+}
+
+abbrev pub tokens-copy {𝓁} : tokens-copy-given {𝓁, _}
+tokens-copy = record {
+  loop-i = λ now. now.stop ≤ length now.input.now;
+  loop-i-measure = λ now. now.stop - now.i;
+}
+
+abbrev pub tokens-skip {𝓁} : tokens-skip-given {𝓁, _}
+tokens-skip = record {
+  loop-k = λ now. now.at + now.k ≤ length now.input.now;
+  loop-k-measure = λ now. length now.pat - now.k;
+}
+
+abbrev pub tokens-attribute {𝓁} : tokens-attribute-given {𝓁, _}
+tokens-attribute = record {
+  loop-i = λ now. now.i ≤ length now.tag.now;
+  loop-i-measure = λ now. length now.tag - now.i;
+}
+
+abbrev pub tokens-until {𝓁} : tokens-until-given {𝓁, _}
+tokens-until = record {
+  loop-i = λ now. (now.start ≤ now.i) × (now.i ≤ length now.tag.now);
+  loop-i-measure = λ now. length now.tag - now.i;
+}
+
+abbrev pub tokens-blanks {𝓁} : tokens-blanks-given {𝓁, _}
+tokens-blanks = record {
+  loop-i = λ now. (now.start ≤ now.i) × (now.i ≤ length now.tag.now);
+  loop-i-measure = λ now. length now.tag - now.i;
+}
+
+abbrev pub tokens-closing {𝓁} : tokens-closing-given {𝓁, _}
+tokens-closing = record {
+  loop-i = λ now. (now.start ≤ now.i) × (now.i ≤ length now.tag.now);
+  loop-i-measure = λ now. length now.tag - now.i;
+}
+
+abbrev pub tokens-decode {𝓁} : tokens-decode-given {𝓁, _}
+tokens-decode = record {
+  loop-i = λ now. now.i ≤ length now.bytes.now;
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+-- ---- tree
+
+abbrev pub tree-still_open {𝓁} : tree-still_open-given {𝓁, _}
+tree-still_open = record {
+  loop-at = λ now. now.at ≤ length now.stack.now;
+  loop-at-measure = λ now. now.at;
+}
+
+abbrev pub tree-build {𝓁} : tree-build-given {𝓁, _}
+tree-build = record {
+  loop-token = λ now. Formed now.nodes × Within now.stack (length now.nodes);
+  loop-k = λ now. (now.k ≤ length now.stack) × Formed now.nodes × Within now.stack (length now.nodes);
+  loop-k-measure = λ now. now.k;
+}
+
+-- ---- text
+
+abbrev pub text-visible_text {𝓁} : text-visible_text-given {𝓁, _}
+text-visible_text = record {
+  walk = λ now. Waiting now.visits (length now.doc.now.nodes) × Tidy now.out × (is_gap now.gap ≡ true);
+}
+
+abbrev pub text-push_children {𝓁} : text-push_children-given {𝓁, _}
+text-push_children = record {
+  loop-k = λ now. (now.k ≤ length now.children.now) × Waiting now.visits.old now.size × Below now.children.now now.size;
+  loop-k-measure = λ now. now.k;
+}
+
+abbrev pub text-add_text {𝓁} : text-add_text-given {𝓁, _}
+text-add_text = record {
+  loop-byte = λ now. Tidy now.out.old × (is_gap now.gap ≡ true);
+}
+
+-- ---- address
+
+abbrev pub address-parse {𝓁} : address-parse-given {𝓁, _}
+address-parse = record {
+  loop-i = λ now. is_url now.url ≡ true;
+  loop-i-measure = λ now. length now.typed - now.i;
+  loop-i-then-typed-eq58 = λ now. is_url now.url ≡ true;
+  loop-i-then-typed-eq58-measure = λ now. length now.typed - now.i;
+  loop-i-2 = λ now. is_url now.url ≡ true;
+  loop-i-2-measure = λ now. length now.typed - now.i;
+}
+
+abbrev pub address-resolve {𝓁} : address-resolve-given {𝓁, _}
+address-resolve = record {
+  loop-folder = λ now. (now.path ≤ now.folder) × (now.folder ≤ length now.base.now);
+  loop-folder-measure = λ now. now.folder;
+}
+
+abbrev pub address-trimmed {𝓁} : address-trimmed-given {𝓁, _}
+address-trimmed = record {
+  loop-stop = λ now. now.stop ≤ length now.link.now;
+  loop-stop-measure = λ now. now.stop;
+  loop-start = λ now. (now.start ≤ now.stop) × (now.stop ≤ length now.link.now);
+  loop-start-measure = λ now. now.stop - now.start;
+}
+
+abbrev pub address-find {𝓁} : address-find-given {𝓁, _}
+address-find = record {
+  loop-i = λ now. (now.start ≤ now.i) × (now.i ≤ length now.bytes.now);
+  loop-i-measure = λ now. length now.bytes - now.i;
+  loop-byte = λ now. (now.start ≤ now.i) × (now.i < length now.bytes.now);
+}
+
+-- ---- answer
+
+abbrev pub answer-line_break {𝓁} : answer-line_break-given {𝓁, _}
+answer-line_break = record {
+  loop-i = λ now. (now.i ≤ now.end) × (now.end ≤ length now.output.now);
+  loop-i-measure = λ now. now.i;
+}
+
+abbrev pub answer-number {𝓁} : answer-number-given {𝓁, _}
+answer-number = record {
+  loop-i = λ now. now.i ≤ length now.output.now;
+  loop-i-measure = λ now. length now.output - now.i;
+}
+
+-- ---- layout
+
+abbrev pub layout-lay_out {𝓁} : layout-lay_out-given {𝓁, _}
+layout-lay_out = record {
+  loop-visits = λ now. Visiting now.visits (length now.doc.now.nodes) × Good now.page;
+}
+
+abbrev pub layout-ask_sheets {𝓁} : layout-ask_sheets-given {𝓁, _}
+layout-ask_sheets = record {
+  loop-i = λ now. Good now.page.old;
+}
+
+abbrev pub layout-push_children {𝓁} : layout-push_children-given {𝓁, _}
+layout-push_children = record {
+  loop-child = λ now. ⊤;
+  loop-k = λ now. (now.k ≤ length now.children.now) × Visiting now.visits.old (length now.doc.now.nodes)
+      × Below now.children.now (length now.doc.now.nodes);
+  loop-k-measure = λ now. now.k;
+}
+
+abbrev pub layout-add_text {𝓁} : layout-add_text-given {𝓁, _}
+layout-add_text = record {
+  loop-i = λ now. (now.i ≤ length now.bytes.now) × Good now.page.old;
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub layout-add_raw {𝓁} : layout-add_raw-given {𝓁, _}
+layout-add_raw = record {
+  loop-i = λ now. (now.i ≤ length now.bytes.now) × Good now.page.old;
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub layout-put {𝓁} : layout-put-given {𝓁, _}
+layout-put = record {
+  loop-i = λ now. (now.i ≤ length now.bytes.now) × Good now.page.old;
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub layout-measure {𝓁} : layout-measure-given {𝓁, _}
+layout-measure = record {
+  loop-i = λ now. now.i ≤ length now.bytes.now;
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub layout-word_end {𝓁} : layout-word_end-given {𝓁, _}
+layout-word_end = record {
+  loop-i = λ now. (now.start ≤ now.i) × (now.i ≤ length now.bytes.now);
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub layout-character {𝓁} : layout-character-given {𝓁, _}
+layout-character = record {
+  loop-i = λ now. (now.at < now.i) × (now.i ≤ length now.bytes.now);
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub layout-append {𝓁} : layout-append-given {𝓁, _}
+layout-append = record {
+  loop-byte = λ now. all_shown now.run.old ≡ true;
+}
+
+abbrev pub layout-cleaned {𝓁} : layout-cleaned-given {𝓁, _}
+layout-cleaned = record {
+  loop-byte = λ now. all_shown now.out ≡ true;
+}
+
+abbrev pub layout-mark {𝓁} : layout-mark-given {𝓁, _}
+layout-mark = record {
+  loop-scale = λ now. (0 < now.scale) × Good now.page.old;
+  loop-scale-measure = λ now. now.number - now.scale;
+  loop-scale-2 = λ now. (all_shown now.bytes ≡ true) × Good now.page.old;
+  loop-scale-2-measure = λ now. now.scale;
+}
+
+abbrev pub layout-forward {𝓁} : layout-forward-given {𝓁, _}
+layout-forward = record {
+  loop-start = λ now. (now.start ≤ length now.content.now) × Good now.page.old;
+  loop-start-measure = λ now. length now.content - now.start;
+}
+
+abbrev pub layout-squeezed {𝓁} : layout-squeezed-given {𝓁, _}
+layout-squeezed = record {
+  loop-byte = λ now. ⊤;
+}
+
+abbrev pub layout-kept_lines {𝓁} : layout-kept_lines-given {𝓁, _}
+layout-kept_lines = record {
+  loop-byte = λ now. all_shown now.out ≡ true;
+}
+
+abbrev pub layout-number_of {𝓁} : layout-number_of-given {𝓁, _}
+layout-number_of = record {
+  loop-i = λ now. now.i ≤ length now.value;
+  loop-i-measure = λ now. length now.value - now.i;
+}
+
+abbrev pub layout-text_size {𝓁} : layout-text_size-given {𝓁, _}
+layout-text_size = record {
+  loop-i = λ now. now.i ≤ length now.bytes.now;
+  loop-i-measure = λ now. length now.bytes - now.i;
+  loop-byte = λ now. ⊤;
+}
+
+abbrev pub layout-take {𝓁} : layout-take-given {𝓁, _}
+layout-take = record {
+  loop-first = λ now. now.first ≤ 200;
+  loop-first-measure = λ now. length now.columns - now.first;
+  loop-i = λ now. (now.first ≤ now.last) × (now.last < 1000);
+  loop-i-measure = λ now. now.last + 1 - now.i;
+  loop-columns = λ now. (now.first ≤ now.last) × (now.last < 1000) × (now.i < 200);
+  loop-columns-measure = λ now. now.i + 1 - length now.columns;
+}
+
+abbrev pub layout-sizes {𝓁} : layout-sizes-given {𝓁, _}
+layout-sizes = record {
+  loop-sizes = λ now. ⊤;
+  loop-i = λ now. now.i ≤ length now.doc.now.nodes;
+  loop-i-measure = λ now. now.i;
+}
+
+abbrev pub layout-field {𝓁} : layout-field-given {𝓁, _}
+layout-field = record {
+  loop-i = λ now. (now.end ≤ length now.doc.now.nodes) × (now.end ≤ length now.page.old.sizes) × Good now.page.old;
+  loop-i-measure = λ now. now.end - now.i;
+}
+
+abbrev pub address-fill {𝓁} : address-fill-given {𝓁, _}
+address-fill = record {
+  loop-byte = λ now. all_plain now.body ≡ true;
+}

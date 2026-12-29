@@ -1,0 +1,391 @@
+//! Splits a page into start tags, end tags and text.
+//!
+//! Comments, `<!..>` and `<?..?>` are dropped, and a tag that the page ends inside is dropped. No tag is read in a `script`, a `style`, a
+//! `title` or a `textarea`, and in the first two no entity either.
+
+use core::mem;
+
+use crate::chars;
+
+ghost { use Rattle.texto.specs.Tokens as tok };
+
+#[derive(Drop)]
+pub enum Token {
+    /// `attributes` is what the tag holds after its name, as written, for `attribute` to read.
+    Start { name: Vec<u8>, attributes: Vec<u8> },
+    End { name: Vec<u8> },
+    Text { bytes: Vec<u8> },
+}
+
+/// Each name is lowercase ASCII and not empty, and each text is not empty.
+#[total]
+pub fn tokenize(input: &[u8]) -> Vec<Token>
+    ensures { tok.all_good result ≡ true }
+{
+    let mut tokens = Vec::new();
+    let mut text = Vec::new();
+    let mut i = 0;
+    while i < input.len() {
+        i = step(input, i, &mut tokens, &mut text);
+    }
+    flush(&mut tokens, &mut text);
+    tokens
+}
+
+#[total]
+fn step(input: &[u8], at: usize, tokens: &mut Vec<Token>, text: &mut Vec<u8>) -> usize
+    requires within { at < length input.now }
+    requires good { tok.all_good tokens.old ≡ true }
+    ensures moves { at < result × result ≤ length input.now }
+    ensures still_good { tok.all_good tokens.new ≡ true }
+{
+    let byte = input[at];
+    if byte == b'<' {
+        return markup(input, at, tokens, text);
+    }
+    if byte == b'&' {
+        return entity(input, at, text);
+    }
+    text.push(byte);
+    at + 1
+}
+
+/// Reads what starts with the `<` at `at`.
+#[total]
+fn markup(input: &[u8], at: usize, tokens: &mut Vec<Token>, text: &mut Vec<u8>) -> usize
+    requires within { at < length input.now }
+    requires good { tok.all_good tokens.old ≡ true }
+    ensures moves { at < result × result ≤ length input.now }
+    ensures still_good { tok.all_good tokens.new ≡ true }
+{
+    let next = at + 1;
+    let comment = skip(input, next, b"!--");
+    if comment > next {
+        flush(tokens, text);
+        // From the first `-`, so `<!-->` and `<!--->` are empty comments.
+        return past(input, next + 1, b"-->");
+    }
+    if next < input.len() && (input[next] == b'!' || input[next] == b'?') {
+        flush(tokens, text);
+        return past(input, next, b">");
+    }
+    if next < input.len() && input[next] == b'/' {
+        return tag(input, at, next + 1, true, tokens, text);
+    }
+    tag(input, at, next, false, tokens, text)
+}
+
+/// Reads a tag whose name would start at `start`. Without a name, the `<` is text.
+#[total]
+fn tag(input: &[u8], at: usize, start: usize, closing: bool, tokens: &mut Vec<Token>, text: &mut Vec<u8>) -> usize
+    requires within { at < start × start ≤ length input.now }
+    requires good { tok.all_good tokens.old ≡ true }
+    ensures moves { at < result × result ≤ length input.now }
+    ensures still_good { tok.all_good tokens.new ≡ true }
+{
+    if start == input.len() || !input[start].is_ascii_alphabetic() {
+        text.push(b'<');
+        return at + 1;
+    }
+    let mut name = Vec::new();
+    name.push(input[start].to_ascii_lowercase());
+    let name_end = read_name(input, start + 1, &mut name);
+    let end = tag_end(input, name_end);
+    if end == input.len() {
+        return end;
+    }
+    flush(tokens, text);
+    if closing {
+        tokens.push(Token::End { name });
+        return end + 1;
+    }
+    let raw = raw_end(input, end + 1, name.as_slice());
+    let mut attributes = Vec::new();
+    copy(input, name_end, end, &mut attributes);
+    if same(&name, b"script") || same(&name, b"style") {
+        copy(input, end + 1, raw, text);
+    } else {
+        decode(&input[end + 1..raw], text);
+    }
+    tokens.push(Token::Start { name, attributes });
+    raw
+}
+
+/// Decodes the entity at `at`, or keeps its `&` as text.
+#[total]
+fn entity(input: &[u8], at: usize, text: &mut Vec<u8>) -> usize
+    requires { at < length input.now }
+    ensures { at < result × result ≤ length input.now }
+{
+    let digits = skip(input, at, b"&#");
+    let (found, end) = if digits > at { number(input, digits) } else { name(input, at + 1) };
+    let Some(character) = found else {
+        text.push(b'&');
+        return at + 1;
+    };
+    text.extend_from_slice(character.encode_utf8(&mut [0; 4]).as_bytes());
+    end
+}
+
+/// Reads what follows `&#`. Browsers don't ask for the `;`.
+#[total]
+fn number(input: &[u8], start: usize) -> (Option<char>, usize)
+    requires { start ≤ length input.now }
+    ensures { start ≤ result.1 × result.1 ≤ length input.now }
+{
+    let first = skip(input, start, b"x");
+    let base = if first > start { 16 } else { 10 };
+    let mut code: u32 = 0;
+    let mut i = first;
+    while i < input.len() {
+        let Some(digit) = (input[i] as char).to_digit(base) else {
+            break;
+        };
+        code = code.saturating_mul(base).saturating_add(digit);
+        i += 1;
+    }
+    if i == first {
+        return (None, i);
+    }
+    (Some(chars::numbered(code)), skip(input, i, b";"))
+}
+
+/// Reads the name that follows `&`, and its `;`.
+#[total]
+fn name(input: &[u8], start: usize) -> (Option<char>, usize)
+    requires { start ≤ length input.now }
+    ensures { start ≤ result.1 × result.1 ≤ length input.now }
+{
+    let mut i = start;
+    while i < input.len() && input[i].is_ascii_alphanumeric() {
+        i += 1;
+    }
+    let end = skip(input, i, b";");
+    if end == i {
+        return (None, i);
+    }
+    (chars::named(&input[start..i]), end)
+}
+
+#[total]
+fn flush(tokens: &mut Vec<Token>, text: &mut Vec<u8>)
+    requires { tok.all_good tokens.old ≡ true }
+    ensures { tok.all_good tokens.new ≡ true }
+{
+    if text.len() == 0 {
+        return;
+    }
+    tokens.push(Token::Text { bytes: mem::replace(text, Vec::new()) });
+}
+
+/// Appends the name's bytes from `start` on, in lowercase, and returns where they end.
+#[total]
+fn read_name(input: &[u8], start: usize, name: &mut Vec<u8>) -> usize
+    requires within { start ≤ length input.now }
+    requires named { tok.all_name name.old ≡ true }
+    ensures moves { start ≤ result × result ≤ length input.now }
+    ensures still_named { tok.all_name name.new ≡ true × length name.old ≤ length name.new }
+{
+    let mut i = start;
+    while i < input.len() && is_name_byte(input[i]) {
+        name.push(input[i].to_ascii_lowercase());
+        i += 1;
+    }
+    i
+}
+
+/// Returns the index of the tag's `>`, which a quoted value may not hold, or the input's end.
+/// A quote starts a value only after `=`, so a stray `'` as in `<p class=it's>` is just a byte.
+#[total]
+fn tag_end(input: &[u8], start: usize) -> usize
+    requires { start ≤ length input.now }
+    ensures { start ≤ result × result ≤ length input.now }
+{
+    let mut i = start;
+    let mut quote: u8 = 0;
+    let mut after_equals = false;
+    while i < input.len() {
+        let byte = input[i];
+        if quote != 0 {
+            if byte == quote {
+                quote = 0;
+            }
+        } else if after_equals && (byte == b'"' || byte == b'\'') {
+            quote = byte;
+        } else if byte == b'>' {
+            return i;
+        }
+        if quote == 0 && !is_blank(byte) {
+            after_equals = byte == b'=';
+        }
+        i += 1;
+    }
+    i
+}
+
+/// Returns the value of a tag's first attribute that is called `wanted`, which is empty if it has none.
+#[total]
+pub fn attribute(tag: &[u8], wanted: &[u8]) -> Option<Vec<u8>> {
+    let mut i = 0;
+    while i < tag.len() {
+        let mut after = until(tag, i, true);
+        let found = after > i && after - i == wanted.len() && skip(tag, i, wanted) == after;
+        after = blanks(tag, after);
+        let mut value = Vec::new();
+        if after < tag.len() && tag[after] == b'=' {
+            let mut from = blanks(tag, after + 1);
+            let quoted = from < tag.len() && (tag[from] == b'"' || tag[from] == b'\'');
+            let to;
+            if quoted {
+                from += 1;
+                to = closing(tag, from, tag[from - 1]);
+            } else {
+                to = until(tag, from, false);
+            }
+            if found {
+                decode(&tag[from..to], &mut value);
+            }
+            after = to;
+        }
+        if found {
+            return Some(value);
+        }
+        i = if after > i { after } else { i + 1 };
+    }
+    None
+}
+
+/// Returns where a name (`named`) or a value with no quotes ends.
+#[total]
+fn until(tag: &[u8], start: usize, named: bool) -> usize
+    requires { start ≤ length tag.now }
+    ensures { start ≤ result × result ≤ length tag.now }
+{
+    let mut i = start;
+    while i < tag.len() && !is_blank(tag[i]) && !(named && (tag[i] == b'=' || tag[i] == b'/')) {
+        i += 1;
+    }
+    i
+}
+
+#[total]
+fn blanks(tag: &[u8], start: usize) -> usize
+    requires { start ≤ length tag.now }
+    ensures { start ≤ result × result ≤ length tag.now }
+{
+    let mut i = start;
+    while i < tag.len() && is_blank(tag[i]) {
+        i += 1;
+    }
+    i
+}
+
+#[total]
+fn closing(tag: &[u8], start: usize, quote: u8) -> usize
+    requires { start ≤ length tag.now }
+    ensures { start ≤ result × result ≤ length tag.now }
+{
+    let mut i = start;
+    while i < tag.len() && tag[i] != quote {
+        i += 1;
+    }
+    i
+}
+
+/// Appends the bytes, with their entities converted.
+#[total]
+fn decode(bytes: &[u8], text: &mut Vec<u8>) {
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            i = entity(bytes, i, text);
+        } else {
+            text.push(bytes[i]);
+            i += 1;
+        }
+    }
+}
+
+/// Returns the index after the first `pat` from `start` on, or the input's end.
+#[total]
+fn past(input: &[u8], start: usize, pat: &[u8]) -> usize
+    requires { start ≤ length input.now }
+    ensures { start ≤ result × result ≤ length input.now }
+{
+    let mut i = start;
+    while i < input.len() {
+        let end = skip(input, i, pat);
+        if end > i {
+            return end;
+        }
+        i += 1;
+    }
+    i
+}
+
+/// For an element with no tags inside, returns where their closing tag starts, or the input's end.
+/// For other names, returns `start`.
+#[total]
+fn raw_end(input: &[u8], start: usize, name: &[u8]) -> usize
+    requires { start ≤ length input.now }
+    ensures { start ≤ result × result ≤ length input.now }
+{
+    if !(same(name, b"script") || same(name, b"style") || same(name, b"title") || same(name, b"textarea")) {
+        return start;
+    }
+    let mut i = start;
+    while i < input.len() {
+        let slash = skip(input, i, b"</");
+        if slash > i && skip(input, slash, name) > slash {
+            return i;
+        }
+        i += 1;
+    }
+    i
+}
+
+#[total]
+fn copy(input: &[u8], start: usize, stop: usize, text: &mut Vec<u8>)
+    requires { start ≤ stop × stop ≤ length input.now }
+{
+    let mut i = start;
+    while i < stop {
+        text.push(input[i]);
+        i += 1;
+    }
+}
+
+/// If `input` has `pat` at `at`, ignoring the case of letters in `input`, returns the index
+/// after it. Otherwise returns `at`.
+#[total]
+pub fn skip(input: &[u8], at: usize, pat: &[u8]) -> usize
+    requires { at ≤ length input.now }
+    ensures { at ≤ result × result ≤ length input.now }
+{
+    let mut k = 0;
+    while k < pat.len() {
+        let j = at + k;
+        if j == input.len() || input[j].to_ascii_lowercase() != pat[k] {
+            return at;
+        }
+        k += 1;
+    }
+    at + k
+}
+
+#[total]
+pub fn same(name: &[u8], other: &[u8]) -> bool {
+    name.len() == other.len() && skip(name, 0, other) == name.len()
+}
+
+#[total]
+fn is_name_byte(byte: u8) -> bool
+    ensures { result ≡ tok.name_char byte }
+{
+    byte.is_ascii_alphanumeric() || byte == b'-'
+}
+
+#[total]
+fn is_blank(byte: u8) -> bool {
+    byte == b' ' || byte == b'\t' || byte == b'\n' || byte == 12 || byte == b'\r'
+}

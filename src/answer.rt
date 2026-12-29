@@ -1,0 +1,83 @@
+//! Reads what TutuFind has curl print: the page, a line break, the URL that it came from, a line break, and curl's exit
+//! code, the HTTP status and the content type, with spaces between.
+
+use crate::tokens::skip;
+
+/// The page is the first `size` bytes, and its URL goes from `size + 1` to `url_end`. `code` and `status` are 0 if curl was cut off.
+#[derive(Drop)]
+pub struct Answer {
+    pub size: usize,
+    pub url_end: usize,
+    pub code: u32,
+    pub status: u32,
+    pub is_text: bool,
+}
+
+#[total]
+pub fn read(output: &[u8]) -> Option<Answer>
+    ensures { (answer : _) → result ≡ Some answer → (answer.size < answer.url_end) × (answer.url_end ≤ length output.now) }
+{
+    let url_end = line_break(output, output.len())?;
+    let size = line_break(output, url_end)?;
+    let (code, next) = number(output, url_end + 1);
+    let (status, next) = number(output, next);
+    Some(Answer { size, url_end, code, status, is_text: is_text(output, next) })
+}
+
+/// Returns the index of the last line break before `end`.
+#[total]
+fn line_break(output: &[u8], end: usize) -> Option<usize>
+    requires { end ≤ length output.now }
+    ensures { (at : ℕ) → result ≡ Some at → at < end }
+{
+    let mut i = end;
+    while i > 0 {
+        i -= 1;
+        if output[i] == b'\n' {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Reads the digits from `start` on, and returns their number and the index after the space that follows.
+#[total]
+fn number(output: &[u8], start: usize) -> (u32, usize)
+    requires { start ≤ length output.now }
+    ensures { result.1 ≤ length output.now }
+{
+    let mut value: u32 = 0;
+    let mut i = start;
+    while i < output.len() && output[i].is_ascii_digit() {
+        value = value.saturating_mul(10).saturating_add((output[i] - b'0') as u32);
+        i += 1;
+    }
+    (value, skip(output, i, b" "))
+}
+
+/// A site may leave the type out.
+#[total]
+fn is_text(output: &[u8], start: usize) -> bool
+    requires { start ≤ length output.now }
+{
+    start == output.len() || skip(output, start, b"text/") > start || skip(output, start, b"application/xhtml") > start
+}
+
+/// What to tell the user about the download, if it failed.
+#[total]
+pub fn problem(answer: &Answer) -> Option<&'static str> {
+    match answer.code {
+        0 if answer.status == 0 => Some("la descarga se cortó"),
+        0 if !answer.is_text && answer.status < 400 => Some("eso no es una página de texto"),
+        0 => None,
+        1 => Some("el sitio redirige a una dirección que no es http ni https, o que no va cifrada"),
+        3 => Some("la dirección no es válida"),
+        5 | 6 => Some("no se encontró el sitio: revisá la dirección y la conexión"),
+        7 => Some("no se pudo conectar con el sitio"),
+        28 => Some("el sitio tardó demasiado"),
+        35 | 60 => Some("la conexión segura con el sitio falló"),
+        47 => Some("el sitio redirige demasiadas veces"),
+        63 => Some("la página es demasiado grande"),
+        _ => Some("la descarga falló"),
+    }
+}

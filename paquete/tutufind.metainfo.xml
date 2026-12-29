@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>tutufind</id>
+  <name>TutuFind</name>
+  <summary>Navegador web ligero que muestra el texto de las páginas</summary>
+  <developer>
+    <name>Oliverio</name>
+  </developer>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <description>
+    <p>TutuFind abre páginas web y muestra su texto con poco consumo de recursos. Lo que el núcleo propio no puede mostrar, como sitios que dependen de JavaScript o de video, se pasa a WebKit si está instalado.</p>
+    <ul>
+      <li>Pestañas, historial y marcadores en archivos de texto.</li>
+      <li>Ajustes en un archivo de configuración legible.</li>
+      <li>No cambia el navegador predeterminado del sistema.</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">tutufind.desktop</launchable>
+  <categories>
+    <category>Network</category>
+    <category>WebBrowser</category>
+  </categories>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="7.0.0" date="2026-12-23" />
+  </releases>
+</component>

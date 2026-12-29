@@ -1,0 +1,294 @@
+-- The goals of src/tree.rt that the default tactic leaves, and the lemmas on lists that they need.
+from RattleGenerated.Prelude use ThisTarget
+mod Tree ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set_other, at_set_same, at_take, same_or_not
+from Rattle.texto.crate.needs use
+    tree-add-returns-clause-kept-goal, tree-build-add-i-requires-clause-parent-goal,
+    tree-build-add-requires-clause-parent-goal, tree-build-loop-k-init-goal, tree-build-loop-token-preserved-goal,
+    tree-impl-Document-node-returns-clause-children-goal
+from Rattle.texto.specs.Tree use Formed, Kids, Within, children_of, kids
+from Rattle.texto.types use tree-Node as Node
+from native.List use get_elem?, get_elem?-eq-none, length, length-append, length-set, set, take
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Lists
+
+none_found : (l : List ℕ) (j c : ℕ) → l ≡ [] → get_elem? l j ≡ some c → ⊥
+none_found l j c empty found =
+    let at_nil : get_elem? [] j ≡ some c = ap (λ m. get_elem? m j) (sym empty) ∙ found in
+    grind only at_nil
+
+at_append_one : (xs : List ℕ) (x i y : ℕ)
+    → get_elem? (xs ++ [ x ]) i ≡ some y
+    → ((i < length xs) × (get_elem? xs i ≡ some y)) ⊎ ((i ≡ length xs) × (y ≡ x))
+at_append_one xs x i y found =
+    let cases : (i < length xs) ⊎ (length xs ≤ i) = omega in
+    elim cases [
+      | inl lt ↦ inl (lt, sym (at_front xs [ x ] i lt) ∙ found)
+      | inr ge ↦
+          let bound : i < length (xs ++ [ x ]) = at_bound (xs ++ [ x ]) i found in
+          let grows : length (xs ++ [ x ]) ≡ length xs + 1 = length-append xs [ x ] in
+          let here : i ≡ length xs = omega only (ge, bound, grows) in
+          let last : some y ≡ some x = sym found ∙ at_back xs [ x ] i 0 (omega only here) in
+          inr (here, grind only last)
+    ]
+
+take_short : (m : ℕ) (l : List ℕ) → length (take m l) ≤ m
+take_short zero _ = omega
+take_short (suc _) [] = omega
+take_short (suc m) (_ ∷ rest) = omega only (take_short m rest)
+
+-- ---- Children
+
+pub kids-at : (xs : List Node) (i : ℕ) (e : Node) → get_elem? xs i ≡ some e → kids xs i ≡ e.children
+kids-at _ _ _ had = ap children_of had
+
+pub none-kids : Kids []
+none-kids = λ i j c found. absurd (none_found (kids [] i) j c refl found)
+
+-- Past the end, a leaf adds no children.
+empty_beyond : (xs : List Node) (x : Node) (i : ℕ)
+    → x.children ≡ [] → length xs ≤ i → kids (xs ++ [ x ]) i ≡ []
+empty_beyond xs x i leaf ge =
+    let cases : (i ≡ length xs) ⊎ (length xs < i) = omega in
+    elim cases [
+      | inl here ↦ ap children_of (at_back xs [ x ] i 0 (omega only here)) ∙ leaf
+      | inr past ↦
+          let grows : length (xs ++ [ x ]) ≡ length xs + 1 = length-append xs [ x ] in
+          ap children_of (get_elem?-eq-none (xs ++ [ x ]) {n = i} (omega only (past, grows)))
+    ]
+
+pub push-kids : (xs : List Node) (x : Node) → x.children ≡ [] → Kids xs → Kids (xs ++ [ x ])
+push-kids xs x leaf before = λ i j c found.
+    let grows : length (xs ++ [ x ]) ≡ length xs + 1 = length-append xs [ x ] in
+    let cases : (i < length xs) ⊎ (length xs ≤ i) = omega in
+    elim cases [
+      | inl lt ↦
+          let same : kids (xs ++ [ x ]) i ≡ kids xs i = ap children_of (at_front xs [ x ] i lt) in
+          let r = before i j c (sym (ap (λ l. get_elem? l j) same) ∙ found) in
+          (r.0, omega only (r.1, grows))
+      | inr ge ↦ absurd (none_found (kids (xs ++ [ x ]) i) j c (empty_beyond xs x i leaf ge) found)
+    ]
+
+-- Node `p` gets the child `i`, which comes after it.
+pub adopt-kids : (xs : List Node) (p i : ℕ) (e e2 : Node)
+    → get_elem? xs p ≡ some e
+    → e2.children ≡ e.children ++ [ i ]
+    → p < i
+    → i < length xs
+    → Kids xs
+    → Kids (set xs p e2)
+adopt-kids xs p i e e2 had grew after inside before = λ k j c found.
+    let size : length (set xs p e2) ≡ length xs = length-set xs p e2 in
+    elim (same_or_not k p) [
+      | inl same ↦
+          let at_p : kids (set xs p e2) k ≡ e2.children =
+              ap (kids (set xs p e2)) same ∙ ap children_of (at_set_same xs p e2 (at_bound xs p had)) in
+          let in_new : get_elem? (e.children ++ [ i ]) j ≡ some c =
+              sym (ap (λ l. get_elem? l j) (at_p ∙ grew)) ∙ found in
+          elim (at_append_one e.children i j c in_new) [
+            | inl kept ↦
+                let r = before p j c (ap (λ l. get_elem? l j) (ap children_of had) ∙ kept.1) in
+                (omega only (same, r.0), omega only (size, r.1))
+            | inr added ↦ (omega only (same, after, added.1), omega only (size, inside, added.1))
+          ]
+      | inr differs ↦
+          let same : kids (set xs p e2) k ≡ kids xs k = ap children_of (at_set_other xs p k e2 differs) in
+          let r = before k j c (sym (ap (λ l. get_elem? l j) same) ∙ found) in
+          (r.0, omega only (size, r.1))
+    ]
+
+-- What `add` does: push a leaf, then give it to `p` as its last child.
+pub add-kids : (xs : List Node) (x e e2 : Node) (p i : ℕ)
+    → i ≡ length xs
+    → p < length xs
+    → x.children ≡ []
+    → get_elem? (xs ++ [ x ]) p ≡ some e
+    → e2.children ≡ e.children ++ [ i ]
+    → Kids xs
+    → Kids (set (xs ++ [ x ]) p e2)
+add-kids xs x e e2 p i index below leaf had grew before =
+    let grows : length (xs ++ [ x ]) ≡ length xs + 1 = length-append xs [ x ] in
+    adopt-kids (xs ++ [ x ]) p i e e2 had grew (omega only (index, below)) (omega only (index, grows))
+      (push-kids xs x leaf before)
+
+-- ---- The invariants of `build`
+
+pub start-formed : (x : Node) → x.children ≡ [] → Formed ([] ++ [ x ])
+start-formed x leaf = (omega, push-kids [] x leaf none-kids)
+
+pub add-formed : (xs ys : List Node) → length ys ≡ length xs + 1 → (Kids xs → Kids ys) → Formed xs → Formed ys
+add-formed xs ys grows kept formed = (omega only grows, kept formed.1)
+
+pub none-within : (n : ℕ) → Within [] n
+none-within n = λ j o found. absurd (grind only found)
+
+pub within-more : (stack : List ℕ) (n m : ℕ) → n ≤ m → Within stack n → Within stack m
+within-more _ _ _ le has = λ j o found. omega only (le, has j o found)
+
+pub within-push : (stack : List ℕ) (n o : ℕ) → o < n → Within stack n → Within (stack ++ [ o ]) n
+within-push stack n o below has = λ j o2 found.
+    elim (at_append_one stack o j o2 found) [
+      | inl kept ↦ has j o2 kept.1
+      | inr added ↦ omega only (below, added.1)
+    ]
+
+pub within-take : (stack : List ℕ) (n m : ℕ) → Within stack n → Within (take m stack) n
+within-take stack n m has = λ j o found.
+    let cases : (j < m) ⊎ (m ≤ j) = omega in
+    elim cases [
+      | inl lt ↦ has j o (sym (at_take stack m j lt) ∙ found)
+      | inr ge ↦
+          let bound : j < length (take m stack) = at_bound (take m stack) j found in
+          absurd (omega only (bound, take_short m stack, ge))
+    ]
+
+-- The top of the stack, or the root, is a node.
+pub parent-in : (stack : List ℕ) (nodes : List Node) (parent : ℕ)
+    → Formed nodes
+    → Within stack (length nodes)
+    → (get_elem? stack (length stack - 1) ≡ some parent) ⊎ (parent ≡ 0)
+    → parent < length nodes
+parent-in stack nodes parent formed within top = elim top [
+  | inl on_top ↦ within (length stack - 1) parent on_top
+  | inr root ↦ omega only (root, formed.0)
+]
+
+-- One turn of `build`'s loop, by the kind of token.
+pub turn-start : (xs ys : List Node) (stack stack2 : List ℕ) (i : ℕ)
+    → Formed xs
+    → Within stack (length xs)
+    → length ys ≡ length xs + 1
+    → (Kids xs → Kids ys)
+    → i ≡ length xs
+    → (stack2 ≡ stack) ⊎ (stack2 ≡ stack ++ [ i ])
+    → Formed ys × Within stack2 (length ys)
+turn-start xs ys stack stack2 i formed within grows kept index pushed =
+    let more : Within stack (length ys) = within-more stack (length xs) (length ys) (omega only grows) within in
+    let after : Within stack2 (length ys) = elim pushed [
+      | inl same ↦ subst (λ s. Within s (length ys)) (sym same) more
+      | inr on_top ↦
+          subst (λ s. Within s (length ys)) (sym on_top)
+            (within-push stack (length ys) i (omega only (index, grows)) more)
+    ] in
+    (add-formed xs ys grows kept formed, after)
+
+pub turn-text : (xs ys : List Node) (stack : List ℕ)
+    → Formed xs
+    → Within stack (length xs)
+    → length ys ≡ length xs + 1
+    → (Kids xs → Kids ys)
+    → Formed ys × Within stack (length ys)
+turn-text xs ys stack formed within grows kept =
+    (add-formed xs ys grows kept formed, within-more stack (length xs) (length ys) (omega only grows) within)
+
+pub turn-end : (xs : List Node) (stack stack2 : List ℕ)
+    → Formed xs
+    → Within stack (length xs)
+    → (stack2 ≡ stack) ⊎ ((m : ℕ) × (stack2 ≡ take m stack))
+    → Formed xs × Within stack2 (length xs)
+turn-end xs stack stack2 formed within cut =
+    let after : Within stack2 (length xs) = elim cut [
+      | inl same ↦ subst (λ s. Within s (length xs)) (sym same) within
+      | inr taken ↦ subst (λ s. Within s (length xs)) (sym taken.1) (within-take stack (length xs) taken.0 within)
+    ] in
+    (formed, after)
+
+-- ---- Answers, with the facts' names as the compiler prints them.
+
+pub tree-impl-Document-node-returns-clause-children {𝓁} :
+    tree-impl-Document-node-returns-clause-children-goal {𝓁}
+tree-impl-Document-node-returns-clause-children known = λ j c found.
+    let had : get_elem? known.args.self.now.nodes known.args.i ≡ some known.element-value.value =
+        ap (λ l. get_elem? l known.args.i) (sym known.deref.ensures.value) ∙ known.element-value.is in
+    known.ranges.self-invariant.formed.1 known.args.i j c
+      (ap (λ l. get_elem? l j) (kids-at known.args.self.now.nodes known.args.i _ had) ∙ found)
+
+pub tree-add-returns-clause-kept {𝓁} : tree-add-returns-clause-kept-goal {𝓁}
+tree-add-returns-clause-kept known before =
+    let e = known.element-value.value in
+    let e2 : Node = record { name = e.name; text = e.text; attributes = e.attributes; children = known.borrow-push-2.new } in
+    let pushed : known.deref_mut.result.old ≡ known.args.nodes.old ++ [ known.args.node ] =
+        known.deref_mut.ensures.before ∙ known.push.ensures.value in
+    let had : get_elem? (known.args.nodes.old ++ [ known.args.node ]) known.args.parent ≡ some e =
+        ap (λ l. get_elem? l known.args.parent) (sym pushed) ∙ known.element-value.is in
+    let ends : set (known.args.nodes.old ++ [ known.args.node ]) known.args.parent e2 ≡ known.args.nodes.new =
+        ap (λ l. set l known.args.parent e2) (sym pushed) ∙ sym known.end-value ∙ known.deref_mut.ensures.after in
+    subst Kids ends
+      (add-kids _ _ e e2 _ _ known.len-i.ensures.value known.requires.parent known.requires.leaf had
+        known.push-2.ensures.value before)
+
+-- The invariant of `build`'s loop, moved along equations of its two parts.
+pub moved : (n n2 : List Node) (s s2 : List ℕ) → n2 ≡ n → s2 ≡ s
+    → Formed n × Within s (length n) → Formed n2 × Within s2 (length n2)
+moved n n2 s s2 en es inv =
+    let w : Within s2 (length n) = subst (λ t. Within t (length n)) (sym es) inv.1 in
+    subst (λ m. Formed m × Within s2 (length m)) (sym en) (inv.0, w)
+
+pub tree-build-loop-token-preserved {𝓁} : tree-build-loop-token-preserved-goal {𝓁}
+tree-build-loop-token-preserved known =
+    let before = known.loop-token.invariant in
+    let n = length known.loop-token.nodes in
+    let cut-stack : Within known.borrow-truncate.new n =
+        subst (λ s. Within s n) (sym known.truncate.ensures.keeps) (within-take _ n _ before.1) in
+    let inv : Formed known.loop-token.nodes × Within known.borrow-truncate.new n = (before.0, cut-stack) in
+    elim known.match-token-2.branch [
+      | inl way ↦
+          let after = way.if-not-is_void in
+          let pushed : (after.stack ≡ known.borrow-truncate.new) ⊎ (after.stack ≡ known.borrow-truncate.new ++ [ way.add-i.result ]) =
+              elim after.branch [
+                | inl w ↦ inr (w.stack-is ∙ w.push-then-not-is_void.ensures.value)
+                | inr w ↦ inl w.stack-is
+              ] in
+          moved _ _ _ _ way.nodes-is way.stack-is
+            (turn-start _ _ _ _ _ inv.0 inv.1 way.add-i.ensures.grows way.add-i.ensures.kept way.add-i.ensures.index pushed)
+      | inr rest ↦ elim rest [
+          | inl way ↦
+              let cut : (way.after-loop-k.stack ≡ known.borrow-truncate.new)
+                    ⊎ ((m : ℕ) × (way.after-loop-k.stack ≡ take m known.borrow-truncate.new)) =
+                  elim way.after-loop-k.branch [
+                    | inl w ↦ inr (_, w.stack-is ∙ w.truncate-then-eq.ensures.keeps)
+                    | inr rest2 ↦ elim rest2 [ inl w ↦ inl w.stack-is | inr w ↦ inl w.stack-is ]
+                  ] in
+              moved _ _ _ _ way.nodes-is way.stack-is (turn-end _ _ _ inv.0 inv.1 cut)
+          | inr way ↦
+              moved _ _ _ _ way.nodes-is way.stack-is
+                (turn-text _ _ _ inv.0 inv.1 way.add.ensures.grows way.add.ensures.kept)
+        ]
+    ]
+
+pub tree-build-add-i-requires-clause-parent {𝓁} : tree-build-add-i-requires-clause-parent-goal {𝓁}
+tree-build-add-i-requires-clause-parent known =
+    let before = known.loop-token.invariant in
+    let within = subst (λ s. Within s (length known.loop-token.nodes)) (sym known.truncate.ensures.keeps) (within-take _ _ _ before.1) in
+    parent-in known.borrow-truncate.new known.loop-token.nodes known.if-len-gt0.parent before.0 within (elim known.if-len-gt0.branch [
+      | inl w ↦ inl
+          (ap (λ l. get_elem? l (length known.borrow-truncate.new - 1)) (sym w.deref-parent.ensures.value)
+            ∙ ap (λ m. get_elem? w.deref-parent.result.now (m - 1)) (sym w.len-then-len-gt0.ensures.value)
+            ∙ w.element-value.is ∙ ap some (sym w.parent-is))
+      | inr w ↦ inr w.parent-is
+    ])
+
+pub tree-build-add-requires-clause-parent {𝓁} : tree-build-add-requires-clause-parent-goal {𝓁}
+tree-build-add-requires-clause-parent known =
+    let before = known.loop-token.invariant in
+    let within = subst (λ s. Within s (length known.loop-token.nodes)) (sym known.truncate.ensures.keeps) (within-take _ _ _ before.1) in
+    parent-in known.borrow-truncate.new known.loop-token.nodes known.if-len-gt0.parent before.0 within (elim known.if-len-gt0.branch [
+      | inl w ↦ inl
+          (ap (λ l. get_elem? l (length known.borrow-truncate.new - 1)) (sym w.deref-parent.ensures.value)
+            ∙ ap (λ m. get_elem? w.deref-parent.result.now (m - 1)) (sym w.len-then-len-gt0.ensures.value)
+            ∙ w.element-value.is ∙ ap some (sym w.parent-is))
+      | inr w ↦ inr w.parent-is
+    ])
+
+pub tree-build-loop-k-init {𝓁} : tree-build-loop-k-init-goal {𝓁}
+tree-build-loop-k-init known =
+    let before = known.loop-token.invariant in
+    let within = subst (λ s. Within s (length known.loop-token.nodes)) (sym known.truncate.ensures.keeps) (within-take _ _ _ before.1) in
+    (omega only known.len-k.ensures.value, before.0, within)

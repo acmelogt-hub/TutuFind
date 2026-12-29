@@ -1,0 +1,592 @@
+//! The values of CSS: numbers, lengths and colors.
+//!
+//! Numbers are in thousandths and saturate, so no sheet can make one overflow.
+
+use crate::tokens::skip;
+
+/// `part` is a share of what holds the element, in thousandths of it, and `px` is in thousandths of a pixel.
+#[derive(Clone, Copy)]
+pub struct Length {
+    pub px: i64,
+    pub part: i64,
+    /// Whether it is a number with no unit.
+    pub plain: bool,
+}
+
+pub const ZERO: Length = Length { px: 0, part: 0, plain: false };
+
+/// The pixels that relative units stand for.
+#[derive(Clone, Copy)]
+pub struct Scale {
+    pub em: usize,
+    pub rem: usize,
+    pub width: usize,
+    pub height: usize,
+}
+
+/// What a `calc`, or a function inside it, has read so far.
+#[derive(Clone, Copy)]
+struct Frame {
+    /// `(`, or `m`, `M` and `c` for `min`, `max` and `clamp`, whose arguments leave the best of them in `best`.
+    kind: u8,
+    best: Length,
+    count: usize,
+    sum: Length,
+    less: bool,
+    term: Length,
+    times: u8,
+}
+
+#[total]
+pub fn is_in(byte: u8, bytes: &[u8]) -> bool {
+    for &other in bytes {
+        if byte == other {
+            return true;
+        }
+    }
+    false
+}
+
+/// The byte at `i`, or 0 past the end.
+#[total]
+pub fn at(bytes: &[u8], i: usize) -> u8 {
+    if i < bytes.len() { bytes[i] } else { 0 }
+}
+
+/// The bytes from `from` to `to`, or as many as there are.
+#[total]
+pub fn cut(bytes: &[u8], from: usize, to: usize) -> &[u8] {
+    let to = to.min(bytes.len());
+    if from <= to { &bytes[from..to] } else { &[] }
+}
+
+/// The index after `pat` if `bytes` has it at `i`, and otherwise `i`.
+#[total]
+pub fn after(bytes: &[u8], i: usize, pat: &[u8]) -> usize {
+    if i <= bytes.len() { skip(bytes, i, pat) } else { i }
+}
+
+#[total]
+pub fn is_blank(byte: u8) -> bool {
+    byte == b' ' || (byte >= 9 && byte <= 13)
+}
+
+/// The index of the first byte from `start` on that is no white space, or `stop`.
+#[total]
+pub fn blanks(bytes: &[u8], start: usize, stop: usize) -> usize {
+    for i in start..stop {
+        if !is_blank(at(bytes, i)) {
+            return i;
+        }
+    }
+    stop.max(start)
+}
+
+/// The index of the first of `wanted` from `start` to `stop` that is inside no quotes, parentheses or brackets, or `stop`.
+#[total]
+pub fn scan(bytes: &[u8], start: usize, stop: usize, wanted: &[u8]) -> usize {
+    let mut quote: u8 = 0;
+    let mut depth: usize = 0;
+    let mut escaped = false;
+    for i in start..stop {
+        let byte = at(bytes, i);
+        if escaped {
+            escaped = false;
+        } else if byte == b'\\' {
+            escaped = true;
+        } else if quote != 0 {
+            if byte == quote || byte == b'\n' {
+                quote = 0;
+            }
+        } else if depth == 0 && is_in(byte, wanted) {
+            return i;
+        } else if byte == b'"' || byte == b'\'' {
+            quote = byte;
+        } else if byte == b'(' || byte == b'[' {
+            depth = depth.saturating_add(1);
+        } else if byte == b')' || byte == b']' {
+            depth = depth.saturating_sub(1);
+        }
+    }
+    stop.max(start)
+}
+
+/// The next word of a value from `start` on, and the index after it.
+#[total]
+pub fn word(bytes: &[u8], start: usize) -> (&[u8], usize) {
+    let from = blanks(bytes, start, bytes.len());
+    let to = scan(bytes, from, bytes.len(), b" \t\n\r,/");
+    (cut(bytes, from, to), to)
+}
+
+// ---- Numbers and lengths
+
+/// Reads a number, and returns the index after it.
+#[total]
+pub fn number(bytes: &[u8], start: usize) -> Option<(i64, usize)> {
+    let sign = at(bytes, start);
+    let mut i = if sign == b'-' || sign == b'+' { start.saturating_add(1) } else { start };
+    let mut value: i64 = 0;
+    let mut unit: i64 = 1000;
+    let mut found = false;
+    let mut after_dot = false;
+    for _ in 0..bytes.len() {
+        let byte = at(bytes, i);
+        if byte.is_ascii_digit() {
+            found = true;
+            let digit = (byte - b'0') as i64;
+            if after_dot {
+                unit = unit / 10;
+                value = value.saturating_add(digit.saturating_mul(unit));
+            } else {
+                value = value.saturating_mul(10).saturating_add(digit.saturating_mul(1000));
+            }
+        } else if byte == b'.' && !after_dot {
+            after_dot = true;
+        } else {
+            break;
+        }
+        i = i.saturating_add(1);
+    }
+    let value = value.min(1_000_000_000_000);
+    if found { Some((if sign == b'-' { negative(value) } else { value }, i)) } else { None }
+}
+
+#[total]
+pub fn negative(value: i64) -> i64 {
+    (0 as i64).saturating_sub(value)
+}
+
+/// `a * b`, both in thousandths.
+#[total]
+pub fn times(a: i64, b: i64) -> i64 {
+    a.saturating_mul(b) / 1000
+}
+
+/// `a / b`, both in thousandths, or 0 if `b` isn't above 0.
+#[total]
+pub fn over(a: i64, b: i64) -> i64 {
+    if b > 0 { a.saturating_mul(1000) / b } else { 0 }
+}
+
+/// A number and its unit, and the index after them.
+#[total]
+fn unit(bytes: &[u8], start: usize, scale: Scale) -> Option<(Length, usize)> {
+    let (value, from) = number(bytes, start)?;
+    if at(bytes, from) == b'%' {
+        return Some((Length { part: value / 100, ..ZERO }, from.saturating_add(1)));
+    }
+    let mut to = from;
+    for _ in from..bytes.len() {
+        if !at(bytes, to).is_ascii_alphabetic() {
+            break;
+        }
+        to = to.saturating_add(1);
+    }
+    let each: usize = match cut(bytes, from, to) {
+        b"" => return Some((Length { px: value, part: 0, plain: true }, to)),
+        b"px" => 1000,
+        b"em" => scale.em.saturating_mul(1000),
+        b"rem" => scale.rem.saturating_mul(1000),
+        b"ex" | b"ch" => scale.em.saturating_mul(500),
+        b"vw" | b"dvw" | b"svw" | b"lvw" | b"vi" => scale.width.saturating_mul(10),
+        b"vh" | b"dvh" | b"svh" | b"lvh" | b"vb" => scale.height.saturating_mul(10),
+        b"vmin" => scale.width.min(scale.height).saturating_mul(10),
+        b"vmax" => scale.width.max(scale.height).saturating_mul(10),
+        b"pt" => 1333,
+        b"pc" => 16_000,
+        b"in" => 96_000,
+        b"cm" => 37_795,
+        b"mm" => 3780,
+        _ => return None,
+    };
+    Some((Length { px: times(value, each.min(1_000_000_000) as i64), ..ZERO }, to))
+}
+
+#[total]
+fn sum(a: Length, b: Length, less: bool) -> Length {
+    let (px, part) = if less { (negative(b.px), negative(b.part)) } else { (b.px, b.part) };
+    Length { px: a.px.saturating_add(px), part: a.part.saturating_add(part), plain: a.plain && b.plain }
+}
+
+/// Puts what a frame multiplies or divides by into its term.
+#[total]
+fn joined(frame: Frame, by: Length) -> Length {
+    let term = frame.term;
+    if frame.times == b'/' {
+        return Length { px: over(term.px, by.px), part: over(term.part, by.px), plain: term.plain };
+    }
+    if frame.times == b'*' {
+        let (a, k) = if by.plain { (term, by.px) } else { (by, term.px) };
+        return Length { px: times(a.px, k), part: times(a.part, k), plain: a.plain };
+    }
+    by
+}
+
+/// Ends an argument of a frame.
+#[total]
+fn ended(frame: Frame, scale: Scale) -> Frame {
+    let value = sum(frame.sum, frame.term, frame.less);
+    let whole = scale.width.min(1_000_000) as i64 * 1000;
+    let is_less = value.px.saturating_add(times(value.part, whole)) < frame.best.px.saturating_add(times(frame.best.part, whole));
+    let better = match frame.kind {
+        b'm' => is_less,
+        b'M' => !is_less,
+        b'c' => if frame.count == 1 { !is_less } else { is_less },
+        _ => true,
+    };
+    let best = if frame.count == 0 || better { value } else { frame.best };
+    Frame { best, count: frame.count.saturating_add(1), ..START }
+}
+
+const START: Frame = Frame {
+    kind: b'(',
+    best: ZERO,
+    count: 0,
+    sum: Length { px: 0, part: 0, plain: true },
+    less: false,
+    term: Length { px: 0, part: 0, plain: true },
+    times: 0,
+};
+
+/// A length, a percentage or a number with no unit, with `calc`, `min`, `max` and `clamp`.
+#[total]
+pub fn length(bytes: &[u8], scale: Scale) -> Option<Length> {
+    let mut frames: Vec<Frame> = Vec::new();
+    let mut i = blanks(bytes, 0, bytes.len());
+    // Whether a value comes next, and not an operator.
+    let mut wants = true;
+    for _ in 0..bytes.len().saturating_add(1) {
+        let mut value = None;
+        if wants {
+            let mut kind = 0;
+            let mut next = i;
+            for &(name, one) in FUNCTIONS {
+                if kind == 0 {
+                    next = after(bytes, i, name);
+                    if next > i {
+                        kind = one;
+                    }
+                }
+            }
+            if kind != 0 {
+                frames.push(Frame { kind, ..START });
+                i = next;
+            } else {
+                let (found, next) = unit(bytes, i, scale)?;
+                value = Some(found);
+                i = next;
+            }
+        } else {
+            let mut frame = frames.pop()?;
+            let byte = at(bytes, i);
+            i = i.saturating_add(1);
+            match byte {
+                b'*' | b'/' => {
+                    frame.times = byte;
+                    wants = true;
+                }
+                b'+' | b'-' => {
+                    frame.sum = sum(frame.sum, frame.term, frame.less);
+                    frame.less = byte == b'-';
+                    frame.times = 0;
+                    wants = true;
+                }
+                b',' => {
+                    frame = Frame { kind: frame.kind, ..ended(frame, scale) };
+                    wants = true;
+                }
+                b')' => value = Some(ended(frame, scale).best),
+                _ => return None,
+            }
+            if value.is_none() {
+                frames.push(frame);
+            }
+        }
+        if let Some(value) = value {
+            let Some(mut frame) = frames.pop() else {
+                return if blanks(bytes, i, bytes.len()) >= bytes.len() { Some(value) } else { None };
+            };
+            frame.term = joined(frame, value);
+            frames.push(frame);
+            wants = false;
+        }
+        i = blanks(bytes, i, bytes.len());
+    }
+    None
+}
+
+const FUNCTIONS: &[(&[u8], u8)] =
+    &[(b"calc(", b'('), (b"-webkit-calc(", b'('), (b"(", b'('), (b"min(", b'm'), (b"max(", b'M'), (b"clamp(", b'c')];
+
+/// A length in whole pixels inside something `whole` pixels wide. There are none below 0.
+#[total]
+pub fn pixels(length: Length, whole: usize) -> usize {
+    let whole = whole.min(1_000_000) as i64 * 1000;
+    let px = length.px.saturating_add(times(length.part, whole)).saturating_add(500) / 1000;
+    if px > 0 { px.min(1_000_000) as usize } else { 0 }
+}
+
+// ---- Colors
+
+/// A color as 0xRRGGBB, and how much it covers what is below it, from 0 to 255.
+#[total]
+pub fn color(bytes: &[u8]) -> Option<(usize, usize)> {
+    let mix = after(bytes, 0, b"color-mix(");
+    if mix == 0 {
+        return simple_color(bytes);
+    }
+    // Two colors, each with how much of it there is after it, or nothing for the rest. All spaces are taken as sRGB.
+    let mut found = [(0, 0); 2];
+    let mut shares = [None; 2];
+    let mut i = scan(bytes, mix, bytes.len(), b",");
+    for k in 0..2 {
+        i = blanks(bytes, i.saturating_add(1), bytes.len());
+        let end = scan(bytes, i, bytes.len(), b",)");
+        for _ in 0..2 {
+            let (word, next) = word(cut(bytes, 0, end), i);
+            if let Some((share, _)) = number(word, 0) {
+                shares[k] = Some(share.max(0).min(100_000));
+            } else if word.len() > 0 {
+                found[k] = simple_color(word)?;
+            }
+            i = next;
+        }
+        i = end;
+    }
+    let first = match (shares[0], shares[1]) {
+        (Some(share), None) => share,
+        (None, Some(share)) => (100_000 as i64).saturating_sub(share),
+        (Some(a), Some(b)) => over(a.saturating_mul(100), a.saturating_add(b)),
+        (None, None) => 50_000,
+    };
+    let first = first.max(0).min(100_000) as usize;
+    // Each color counts as much as it covers.
+    let (a, b) = (first.saturating_mul(found[0].1), (100_000 - first).saturating_mul(found[1].1));
+    let all = a.saturating_add(b).max(1);
+    let one = |unit: usize| -> usize {
+        if unit == 0 {
+            return 0;
+        }
+        let (x, y) = (found[0].0 / unit % 256, found[1].0 / unit % 256);
+        (x.saturating_mul(a).saturating_add(y.saturating_mul(b)) / all).min(255)
+    };
+    Some((one(65536) * 65536 + one(256) * 256 + one(1), a.saturating_add(b) / 100_000))
+}
+
+#[total]
+fn simple_color(bytes: &[u8]) -> Option<(usize, usize)> {
+    if at(bytes, 0) == b'#' {
+        return hex(cut(bytes, 1, bytes.len()));
+    }
+    let open = scan_open(bytes);
+    if open < bytes.len() {
+        let name = cut(bytes, 0, open);
+        let (a, b, c, d) = arguments(cut(bytes, open.saturating_add(1), bytes.len()), name)?;
+        let (red, green, blue) = match name {
+            b"rgb" | b"rgba" => (a, b, c),
+            b"hsl" | b"hsla" => hsl(a, b, c),
+            b"oklch" => {
+                let (sine, cosine) = sine(c);
+                oklab(a, times(b, cosine), times(b, sine))
+            }
+            b"oklab" => oklab(a, b, c),
+            _ => return None,
+        };
+        return Some((channel(red) * 65536 + channel(green) * 256 + channel(blue), channel(d)));
+    }
+    if bytes == b"transparent" {
+        return Some((0, 0));
+    }
+    for &(name, value) in NAMES {
+        if bytes == name {
+            return Some((value, 255));
+        }
+    }
+    None
+}
+
+#[total]
+fn scan_open(bytes: &[u8]) -> usize {
+    for i in 0..bytes.len() {
+        if at(bytes, i) == b'(' {
+            return i;
+        }
+    }
+    bytes.len()
+}
+
+/// From thousandths to a byte.
+#[total]
+fn channel(value: i64) -> usize
+    ensures { result < 256 }
+{
+    if value <= 0 {
+        return 0;
+    }
+    if value >= 1000 {
+        return 255;
+    }
+    ((value * 255 + 500) / 1000) as usize
+}
+
+#[total]
+fn hex(digits: &[u8]) -> Option<(usize, usize)> {
+    let mut value: usize = 0;
+    let short = digits.len() < 5;
+    let mut count: usize = 0;
+    for &byte in digits {
+        let digit = (byte as char).to_digit(16)? as usize;
+        value = value.saturating_mul(16).saturating_add(digit);
+        if short {
+            value = value.saturating_mul(16).saturating_add(digit);
+        }
+        count = count.saturating_add(if short { 2 } else { 1 });
+    }
+    match count {
+        6 => Some((value, 255)),
+        8 => Some((value / 256, value % 256)),
+        _ => None,
+    }
+}
+
+/// The four numbers of a function that makes a color, in thousandths: of the whole, but for the hue, in degrees, and for
+/// the last two of `oklab`.
+#[total]
+fn arguments(bytes: &[u8], name: &[u8]) -> Option<(i64, i64, i64, i64)> {
+    let rgb = name == b"rgb" || name == b"rgba";
+    let mut found = (0, 0, 0, 1000);
+    let mut count: usize = 0;
+    let mut i = 0;
+    for _ in 0..bytes.len() {
+        let byte = at(bytes, i);
+        if is_blank(byte) || byte == b',' || byte == b'/' {
+            i = i.saturating_add(1);
+            continue;
+        }
+        if byte == b')' || i >= bytes.len() {
+            break;
+        }
+        let none = after(bytes, i, b"none");
+        let (mut value, mut end) = if none > i { (0, none) } else { number(bytes, i)? };
+        if at(bytes, end) == b'%' {
+            value = value / 100;
+            end = end.saturating_add(1);
+        } else if rgb && count < 3 {
+            value = value / 255;
+        } else {
+            end = after(bytes, end, b"deg");
+        }
+        match count {
+            0 => found.0 = value,
+            1 => found.1 = value,
+            2 => found.2 = value,
+            _ => found.3 = value,
+        }
+        count = count.saturating_add(1);
+        i = end;
+    }
+    if count >= 3 { Some(found) } else { None }
+}
+
+#[total]
+fn hsl(hue: i64, saturation: i64, lightness: i64) -> (i64, i64, i64) {
+    let lightness = lightness.max(0).min(1000);
+    let amount = times(saturation.max(0).min(1000), lightness.min(1000 - lightness));
+    let one = |n: i64| -> i64 {
+        let k = turned(n.saturating_mul(30_000).saturating_add(hue)) / 30;
+        let rise = k.saturating_sub(3000).min((9000 as i64).saturating_sub(k)).min(1000).max(-1000);
+        lightness.saturating_sub(times(amount, rise))
+    };
+    (one(0), one(8), one(4))
+}
+
+/// An angle in thousandths of a degree, from 0 to a whole turn.
+#[total]
+fn turned(angle: i64) -> i64 {
+    let rest = angle % 360_000;
+    if rest < 0 { rest.saturating_add(360_000) } else { rest }
+}
+
+/// The sine and cosine of an angle, by Bhaskara's formula, which is never off by more than 2 in 1000.
+#[total]
+fn sine(angle: i64) -> (i64, i64) {
+    let half = |angle: i64| -> i64 {
+        let angle = turned(angle) / 1000;
+        let (x, below) = if angle >= 180 { (angle.saturating_sub(180), true) } else { (angle, false) };
+        let square = x.saturating_mul((180 as i64).saturating_sub(x));
+        let value = over(square.saturating_mul(4), (40_500 as i64).saturating_sub(square));
+        if below { negative(value) } else { value }
+    };
+    (half(angle), half(angle.saturating_add(90_000)))
+}
+
+/// Björn Ottosson's matrices, in ten thousandths.
+#[total]
+fn oklab(light: i64, a: i64, b: i64) -> (i64, i64, i64) {
+    let light = light.max(0).min(1000);
+    let (a, b) = (a.max(-500).min(500), b.max(-500).min(500));
+    let cube = |m: i64, n: i64| -> i64 {
+        let root = light.saturating_add(a.saturating_mul(m).saturating_add(b.saturating_mul(n)) / 10_000);
+        times(times(root.saturating_mul(1000), root), root)
+    };
+    let (l, m, s) = (cube(3963, 2158), cube(-1056, -639), cube(-895, -12_915));
+    let one = |x: i64, y: i64, z: i64| -> i64 {
+        // The light of a screen's point, in millionths, to the byte that asks for it.
+        let wanted = l.saturating_mul(x).saturating_add(m.saturating_mul(y)).saturating_add(s.saturating_mul(z)) / 10_000;
+        let mut low: i64 = 0;
+        let mut step: i64 = 512;
+        for _ in 0..10 {
+            let next = low.saturating_add(step);
+            let inner = times(next, 305).saturating_add(682);
+            let light = times(next.saturating_mul(1000), times(next, inner).saturating_add(13));
+            if light <= wanted {
+                low = next;
+            }
+            step = step / 2;
+        }
+        low
+    };
+    (one(40_767, -33_077, 2310), one(-12_684, 26_098, -3413), one(-42, -7034, 17_076))
+}
+
+const NAMES: &[(&[u8], usize)] = &[
+    (b"aliceblue", 0xf0f8ff), (b"antiquewhite", 0xfaebd7), (b"aqua", 0x00ffff), (b"aquamarine", 0x7fffd4),
+    (b"azure", 0xf0ffff), (b"beige", 0xf5f5dc), (b"bisque", 0xffe4c4), (b"black", 0x000000),
+    (b"blanchedalmond", 0xffebcd), (b"blue", 0x0000ff), (b"blueviolet", 0x8a2be2), (b"brown", 0xa52a2a),
+    (b"burlywood", 0xdeb887), (b"cadetblue", 0x5f9ea0), (b"chartreuse", 0x7fff00), (b"chocolate", 0xd2691e),
+    (b"coral", 0xff7f50), (b"cornflowerblue", 0x6495ed), (b"cornsilk", 0xfff8dc), (b"crimson", 0xdc143c),
+    (b"cyan", 0x00ffff), (b"darkblue", 0x00008b), (b"darkcyan", 0x008b8b), (b"darkgoldenrod", 0xb8860b),
+    (b"darkgray", 0xa9a9a9), (b"darkgreen", 0x006400), (b"darkgrey", 0xa9a9a9), (b"darkkhaki", 0xbdb76b),
+    (b"darkmagenta", 0x8b008b), (b"darkolivegreen", 0x556b2f), (b"darkorange", 0xff8c00), (b"darkorchid", 0x9932cc),
+    (b"darkred", 0x8b0000), (b"darksalmon", 0xe9967a), (b"darkseagreen", 0x8fbc8f), (b"darkslateblue", 0x483d8b),
+    (b"darkslategray", 0x2f4f4f), (b"darkslategrey", 0x2f4f4f), (b"darkturquoise", 0x00ced1), (b"darkviolet", 0x9400d3),
+    (b"deeppink", 0xff1493), (b"deepskyblue", 0x00bfff), (b"dimgray", 0x696969), (b"dimgrey", 0x696969),
+    (b"dodgerblue", 0x1e90ff), (b"firebrick", 0xb22222), (b"floralwhite", 0xfffaf0), (b"forestgreen", 0x228b22),
+    (b"fuchsia", 0xff00ff), (b"gainsboro", 0xdcdcdc), (b"ghostwhite", 0xf8f8ff), (b"gold", 0xffd700),
+    (b"goldenrod", 0xdaa520), (b"gray", 0x808080), (b"green", 0x008000), (b"greenyellow", 0xadff2f),
+    (b"grey", 0x808080), (b"honeydew", 0xf0fff0), (b"hotpink", 0xff69b4), (b"indianred", 0xcd5c5c),
+    (b"indigo", 0x4b0082), (b"ivory", 0xfffff0), (b"khaki", 0xf0e68c), (b"lavender", 0xe6e6fa),
+    (b"lavenderblush", 0xfff0f5), (b"lawngreen", 0x7cfc00), (b"lemonchiffon", 0xfffacd), (b"lightblue", 0xadd8e6),
+    (b"lightcoral", 0xf08080), (b"lightcyan", 0xe0ffff), (b"lightgoldenrodyellow", 0xfafad2), (b"lightgray", 0xd3d3d3),
+    (b"lightgreen", 0x90ee90), (b"lightgrey", 0xd3d3d3), (b"lightpink", 0xffb6c1), (b"lightsalmon", 0xffa07a),
+    (b"lightseagreen", 0x20b2aa), (b"lightskyblue", 0x87cefa), (b"lightslategray", 0x778899),
+    (b"lightslategrey", 0x778899), (b"lightsteelblue", 0xb0c4de), (b"lightyellow", 0xffffe0), (b"lime", 0x00ff00),
+    (b"limegreen", 0x32cd32), (b"linen", 0xfaf0e6), (b"magenta", 0xff00ff), (b"maroon", 0x800000),
+    (b"mediumaquamarine", 0x66cdaa), (b"mediumblue", 0x0000cd), (b"mediumorchid", 0xba55d3),
+    (b"mediumpurple", 0x9370db), (b"mediumseagreen", 0x3cb371), (b"mediumslateblue", 0x7b68ee),
+    (b"mediumspringgreen", 0x00fa9a), (b"mediumturquoise", 0x48d1cc), (b"mediumvioletred", 0xc71585),
+    (b"midnightblue", 0x191970), (b"mintcream", 0xf5fffa), (b"mistyrose", 0xffe4e1), (b"moccasin", 0xffe4b5),
+    (b"navajowhite", 0xffdead), (b"navy", 0x000080), (b"oldlace", 0xfdf5e6), (b"olive", 0x808000),
+    (b"olivedrab", 0x6b8e23), (b"orange", 0xffa500), (b"orangered", 0xff4500), (b"orchid", 0xda70d6),
+    (b"palegoldenrod", 0xeee8aa), (b"palegreen", 0x98fb98), (b"paleturquoise", 0xafeeee), (b"palevioletred", 0xdb7093),
+    (b"papayawhip", 0xffefd5), (b"peachpuff", 0xffdab9), (b"peru", 0xcd853f), (b"pink", 0xffc0cb), (b"plum", 0xdda0dd),
+    (b"powderblue", 0xb0e0e6), (b"purple", 0x800080), (b"rebeccapurple", 0x663399), (b"red", 0xff0000),
+    (b"rosybrown", 0xbc8f8f), (b"royalblue", 0x4169e1), (b"saddlebrown", 0x8b4513), (b"salmon", 0xfa8072),
+    (b"sandybrown", 0xf4a460), (b"seagreen", 0x2e8b57), (b"seashell", 0xfff5ee), (b"sienna", 0xa0522d),
+    (b"silver", 0xc0c0c0), (b"skyblue", 0x87ceeb), (b"slateblue", 0x6a5acd), (b"slategray", 0x708090),
+    (b"slategrey", 0x708090), (b"snow", 0xfffafa), (b"springgreen", 0x00ff7f), (b"steelblue", 0x4682b4),
+    (b"tan", 0xd2b48c), (b"teal", 0x008080), (b"thistle", 0xd8bfd8), (b"tomato", 0xff6347), (b"turquoise", 0x40e0d0),
+    (b"violet", 0xee82ee), (b"wheat", 0xf5deb3), (b"white", 0xffffff), (b"whitesmoke", 0xf5f5f5), (b"yellow", 0xffff00),
+    (b"yellowgreen", 0x9acd32),
+];

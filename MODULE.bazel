@@ -1,0 +1,9 @@
+"""El crate `texto`, fuera del repo de Rattle. Mismo esquema que rattle/tests/outside."""
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    # Carpeta rattle/ del clon de github.com/anthropics/rattle (la que tiene build/rattle).
+    # Cambiar a la ruta real de tu PC si el clon no está al lado de esta carpeta.
+    path = "../rattle/rattle",
+)

@@ -1,0 +1,94 @@
+-- Lemmas on the specs of `layout`, and the goals of src/layout.rt that the default tactic leaves.
+from RattleGenerated.Prelude use ThisTarget
+mod Layout ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_end, at_front, at_take
+from Rattle.texto.crate.needs use
+    layout-push_children-loop-k-preserved-goal, layout-step-push_children-requires-goal,
+    layout-step-returns-then-hidden-goal, layout-step-returns-then-is_field-goal, layout-step-returns-then-leaving-goal
+from Rattle.texto.crate.proofs.Text use below-children
+from Rattle.texto.specs.Text use Below
+from Rattle.texto.specs.Layout use Good, Waiting, all_shown, all_sound, shown, sound
+from Rattle.texto.types use layout-Item as Item, layout-Style as Style
+from native.List use get_elem?, length-append, length-take
+from native.Nat use min-le_left
+from std.Option use none-ne-some, some-injective
+from std.Path use subst, sym, ◌∙◌
+
+pub all_shown-push : (bytes : List ℕ) (b : ℕ) → all_shown (bytes ++ [ b ]) ≡ (all_shown bytes && shown b)
+all_shown-push [] b = grind
+all_shown-push (x ∷ rest) b = grind (all_shown-push rest b)
+
+pub all_sound-push : (items : List Item) (item : Item) → all_sound (items ++ [ item ]) ≡ (all_sound items && sound item)
+all_sound-push [] item = grind
+all_sound-push (x ∷ rest) item = grind (all_sound-push rest item)
+
+pub none-visiting : (limit : ℕ) → Waiting [] limit
+none-visiting limit = λ j visit here. absurd (none-ne-some visit here)
+
+pub visiting-push : (visits : List (ℕ × Bool × Style)) (visit : ℕ × Bool × Style) (limit : ℕ)
+    → Waiting visits limit → visit.0 < limit → Waiting (visits ++ [ visit ]) limit
+visiting-push visits visit limit old below = λ j other here.
+    let inside : j < length (visits ++ [ visit ]) = at_bound (visits ++ [ visit ]) j here in
+    let cases : (j < length visits) ⊎ (j ≡ length visits) = omega (inside, length-append visits [ visit ]) in
+    elim cases [
+      | inl front ↦ old j other (sym (at_front visits [ visit ] j front) ∙ here)
+      | inr last ↦
+          let there : get_elem? (visits ++ [ visit ]) (length visits) ≡ Some other =
+            subst (λ k. get_elem? (visits ++ [ visit ]) k ≡ Some other) last here in
+          let same : visit ≡ other = some-injective visit other (sym (at_end visits visit) ∙ there) in
+          subst (λ v. v.0 < limit) same below
+    ]
+
+pub visiting-take : (visits : List (ℕ × Bool × Style)) (n limit : ℕ) → Waiting visits limit → Waiting (take n visits) limit
+visiting-take visits n limit old = λ j other here.
+    let inside : j < length (take n visits) = at_bound (take n visits) j here in
+    let short : j < n = omega (inside, length-take n visits, min-le_left n (length visits)) in
+    old j other (sym (at_take visits n j short) ∙ here)
+
+-- ---- Answers
+
+pub layout-step-returns-then-leaving {𝓁} : layout-step-returns-then-leaving-goal {𝓁}
+layout-step-returns-then-leaving known =
+    let n = length known.args.doc.now.nodes in
+    ( subst (λ v. Waiting v n) (sym (known.end-visits ∙ known.pop-at.ensures.rest)) (visiting-take _ _ n known.requires.0)
+    , known.leave.ensures.value )
+
+pub layout-step-returns-then-hidden {𝓁} : layout-step-returns-then-hidden-goal {𝓁}
+layout-step-returns-then-hidden known =
+    let n = length known.args.doc.now.nodes in
+    let kept : Good known.if-len-eq0.page = elim known.if-len-eq0.branch [
+      | inl way ↦ subst Good (sym way.page-is) way.words.ensures.value
+      | inr way ↦ subst Good (sym way.page-is) known.requires.1
+    ] in
+    ( subst (λ v. Waiting v n) (sym (known.end-visits ∙ known.pop-at.ensures.rest)) (visiting-take _ _ n known.requires.0)
+    , subst Good (sym known.end-page) kept )
+
+pub layout-step-returns-then-is_field {𝓁} : layout-step-returns-then-is_field-goal {𝓁}
+layout-step-returns-then-is_field known =
+    let n = length known.args.doc.now.nodes in
+    ( subst (λ v. Waiting v n) (sym (known.end-visits ∙ known.pop-at.ensures.rest)) (visiting-take _ _ n known.requires.0)
+    , known.enter-inside.ensures.value )
+
+pub layout-step-push_children-requires {𝓁} : layout-step-push_children-requires-goal {𝓁}
+layout-step-push_children-requires known =
+    let n = length known.args.doc.now.nodes in
+    let popped : Waiting known.borrow-pop.new n =
+        subst (λ v. Waiting v n) (sym known.pop-at.ensures.rest) (visiting-take _ _ n known.requires.0) in
+    let inside : known.in-Some.field-0.0 < n = at_bound _ _ known.node-node.ensures.value in
+    ( subst (λ v. Waiting v n) (sym known.push.ensures.value) (visiting-push _ _ n popped inside)
+    , subst (λ c. Below c n) (sym known.deref-4.ensures.value) (below-children _ _ n known.node-node.ensures.children) )
+
+pub layout-push_children-loop-k-preserved {𝓁} : layout-push_children-loop-k-preserved-goal {𝓁}
+layout-push_children-loop-k-preserved known =
+    let inv = known.loop-k.invariant in
+    let n = length known.args.doc.now.nodes in
+    let inside : known.element-children.value < n = inv.2 _ _ known.element-children.is in
+    ( omega only (known.k.is, inv.0, known.loop-k-test.is)
+    , subst (λ v. Waiting v n) (sym known.push.ensures.value) (visiting-push _ _ _ inv.1 inside)
+    , inv.2 )

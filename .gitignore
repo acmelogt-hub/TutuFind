@@ -1,0 +1,12 @@
+/bazel-*
+/MODULE.bazel.lock
+/copia-antes-ascii/
+/bin/tutufind-ventana
+/bin/tutufind-webkit
+/compilado/
+__pycache__/
+*.o
+paquete/arch/*.tar.gz
+paquete/arch/pkg/
+paquete/arch/src/
+paquete/arch/*.zst

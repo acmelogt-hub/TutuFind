@@ -1,0 +1,25 @@
+-- The shape of a document: an arena whose children come after their parents.
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.texto.types use tree-Node as Node
+from native.List use get_elem?, length
+from std.List use List, []
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub children_of : Option Node → List ℕ
+children_of none = []
+children_of (some node) = node.children
+
+-- The children of node `i`, or none if there is no such node.
+abbrev pub kids : List Node → ℕ → List ℕ
+kids nodes i = children_of (get_elem? nodes i)
+
+abbrev pub Kids : List Node → Type 0
+Kids nodes = (i j c : ℕ) → get_elem? (kids nodes i) j ≡ some c → (i < c) × (c < length nodes)
+
+abbrev pub Formed : List Node → Type 0
+Formed nodes = (0 < length nodes) × Kids nodes
+
+-- Every index in `stack` is below `n`.
+abbrev pub Within : List ℕ → ℕ → Type 0
+Within stack n = (j o : ℕ) → get_elem? stack j ≡ some o → o < n

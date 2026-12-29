@@ -1,0 +1,2435 @@
+//! Lays a page out: where each piece of text goes, in which font and size, which link it belongs to, and the boxes
+//! behind it.
+//!
+//! The window draws the items and decides nothing about the page. Places are in pixels, but a line's `x` is kept in
+//! thousandths of one, since the fonts' widths are in thousandths of their size.
+//!
+//! Three walks: `styles` goes from the root down, `sizes` from the leaves up, and `lay_out` puts each thing in its place.
+
+use core::mem;
+
+use crate::address;
+use crate::css::View;
+use crate::style::{
+    BODY, BOLD, CENTER, Inner, LEFT, Look, MIDDLE, MONO, Outer, PLAIN, RIGHT, SHEETS, Shape, Styles, TITLE, Track, heading, is_field, light,
+    look_at, over, plain_shape, sheet_url, styles, thickness, tint,
+};
+use crate::tokens::{attribute, same, skip};
+use crate::tree::{Document, Node, is_cell};
+use crate::value::{Length, ZERO, is_in, pixels};
+
+ghost { from Rattle.texto.specs.Layout use Good, Waiting, all_shown, all_sound, shown };
+ghost { from Rattle.texto.specs.Address use is_url };
+ghost { from Rattle.texto.specs.Text use Below };
+
+#[derive(Drop)]
+pub enum Item {
+    Title { bytes: Vec<u8> },
+    /// A style sheet that the page asks for, in the page's order.
+    Sheet { url: Vec<u8> },
+    /// The links count from 1, in the order of these items.
+    Link { url: Vec<u8> },
+    /// `y` is the text's baseline. `link` is 0 outside links. `element` is the number that ventana/dom.js gave to the
+    /// nearest element, or 0. `color` is 0 for the one that TutuFind chooses, 1 for its ink, and otherwise 2 more than
+    /// 0xRRGGBB. `dark` is whether what is behind the text is.
+    Text { font: usize, size: usize, look: Look, color: usize, dark: bool, link: usize, element: usize, x: usize, y: usize, bytes: Vec<u8> },
+    /// What marks an element of a list.
+    Bullet { x: usize, y: usize, dark: bool },
+    Rule { x: usize, y: usize, width: usize, strong: bool },
+    /// `order` is the place among the page's images. Until the window knows an image's size, `width` may be 0.
+    Image { order: usize, link: usize, element: usize, x: usize, y: usize, width: usize, height: usize, url: Vec<u8> },
+    /// The forms count from 1, too.
+    Form { post: bool, url: Vec<u8> },
+    Field { field: Field, form: usize, element: usize, x: usize, y: usize, name: Vec<u8>, value: Vec<u8>, label: Vec<u8> },
+    /// An option of the last field.
+    Choice { chosen: bool, value: Vec<u8>, label: Vec<u8> },
+}
+
+/// A background and its border, which go behind every item. `back` is 0 for none, 1 for that of code, and otherwise 2 more
+/// than 0xRRGGBB. `border` has the width and the color of the lines on top, right, bottom and left.
+#[derive(Clone, Copy)]
+pub struct Block {
+    pub x: usize,
+    pub y: usize,
+    pub width: usize,
+    pub height: usize,
+    pub back: usize,
+    pub radius: usize,
+    pub border: [(usize, usize); 4],
+}
+
+#[derive(Drop)]
+pub struct Drawing {
+    pub items: Vec<Item>,
+    pub blocks: Vec<Block>,
+    /// How far each item goes from its place, to the right and down.
+    pub moves: Vec<(usize, usize)>,
+    /// The color of the page, as a block's, and whether it chooses the width of its text.
+    pub canvas: usize,
+    pub sized: bool,
+}
+
+/// `kind` is `t` for text, `p` for a password, `a` for text of several lines, `c` for a box to tick, `r` for one of
+/// several, `o` for options, `s` for what sends the form, `b` for another button, `f` for a file and `h` if hidden.
+#[derive(Clone, Copy)]
+pub struct Field {
+    pub kind: u8,
+    pub checked: bool,
+    pub disabled: bool,
+    pub width: usize,
+    pub height: usize,
+}
+
+/// Each of the 4 fonts has the widths of the first `GLYPHS` characters, two bytes each with the low one first.
+pub const GLYPHS: usize = 0x2500;
+/// The window knows the width and height of the first `IMAGES` images, two bytes each. 0 and 0 is an image that is still
+/// to come, and 0 and 1 one that never will.
+pub const IMAGES: usize = 256;
+
+/// The space between a table's columns, in thousandths, unless the page draws its cells.
+const BETWEEN: usize = 20_000;
+/// The columns of a table, and the ones that a cell may span.
+const COLUMNS: usize = 200;
+/// How far past its end a line may go, in thousandths, for what the divisions leave out.
+const SLACK: usize = 1500;
+/// Where a page starts, so that there is room above it for what a line may lift.
+const TOP: usize = 1000;
+
+/// What a node needs with its margins, in thousandths of a pixel: `least` for its widest word, and `most` for its longest
+/// line.
+#[derive(Clone, Copy)]
+struct Size {
+    least: usize,
+    most: usize,
+    /// Whether it has a digit, and whether it has anything that a number doesn't.
+    digit: bool,
+    other: bool,
+    /// The index after its last descendant.
+    end: usize,
+}
+
+const NOTHING: Size = Size { least: 0, most: 0, digit: false, other: false, end: 0 };
+
+/// The look of what is around some text, and its place.
+#[derive(Clone, Copy)]
+struct Style {
+    look: Look,
+    indent: usize,
+    /// Where lines end, and where a table may.
+    right: usize,
+    wide: usize,
+    link: usize,
+    element: usize,
+    form: usize,
+    /// The place of a list's element, or 0 if it has none.
+    number: usize,
+    /// The block of this element, counted from 1, or 0.
+    block: usize,
+    /// Whether this element has a place that `lanes` gave it, and whether what is right inside it does.
+    slotted: bool,
+    lanes: bool,
+    /// The color behind, as 0xRRGGBB, that of the text's own background, as a block's, and that of the rows of a table.
+    behind: usize,
+    marked: usize,
+    rows: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Column {
+    least: usize,
+    most: usize,
+    left: usize,
+    right: usize,
+    digit: bool,
+    other: bool,
+    /// The rows that a cell still takes, with the current one.
+    busy: usize,
+}
+
+/// The place that an element of a `flex` or a `grid` gets, and whether it starts a row.
+#[derive(Clone, Copy)]
+struct Slot {
+    left: usize,
+    right: usize,
+    first: bool,
+}
+
+/// What is in a cell or a slot: its block, and the first and last of its items and blocks.
+#[derive(Clone, Copy)]
+struct Cell {
+    block: usize,
+    items: (usize, usize),
+    blocks: (usize, usize),
+    bottom: usize,
+}
+
+#[derive(Drop)]
+struct Table {
+    columns: Vec<Column>,
+    slots: Vec<Slot>,
+    /// Whether there are lines between the rows, as only a table with headings has.
+    ruled: bool,
+    /// Whether the page draws the cells.
+    drawn: bool,
+    /// Where the next cell may go, and where the current row starts and ends.
+    next: usize,
+    top: usize,
+    bottom: usize,
+    /// The row's cells, and its block.
+    cells: Vec<Cell>,
+    block: usize,
+    /// The space between rows, and how what is shorter than its row goes in it, as in `Shape::items`.
+    gap: usize,
+    items: u8,
+}
+
+/// The current line, or where the next one starts.
+#[derive(Clone, Copy)]
+struct Line {
+    /// Where the next character goes, in thousandths, and the baseline, or if no line is open, where what came last ends.
+    x: usize,
+    y: usize,
+    /// The line's space over and under its baseline, and how much more over it something needed.
+    above: usize,
+    under: usize,
+    grown: usize,
+    /// The least that `y` may be after this line, for what hangs from it.
+    bottom: usize,
+    /// The space after the last image or field, which doesn't count at the end of a line.
+    tail: usize,
+    /// The first item and block of the line.
+    items: usize,
+    blocks: usize,
+    /// Whether there is a line, and whether it has text.
+    open: bool,
+    used: bool,
+    /// Whether a space comes before the next word.
+    space: bool,
+}
+
+const NO_LINE: Line = Line {
+    x: 0, y: TOP, above: 0, under: 0, grown: 0, bottom: 0, tail: 0, items: 0, blocks: 0, open: false, used: false, space: false,
+};
+
+/// Items and blocks that go to the right and down.
+#[derive(Clone, Copy)]
+struct Move {
+    items: (usize, usize),
+    blocks: (usize, usize),
+    right: usize,
+    down: usize,
+}
+
+#[derive(Drop)]
+struct Page<'a> {
+    widths: &'a [u8],
+    images: &'a [u8],
+    base: &'a [u8],
+    styles: Styles,
+    sizes: Vec<Size>,
+    items: Vec<Item>,
+    blocks: Vec<Block>,
+    moves: Vec<Move>,
+    tables: Vec<Table>,
+    /// The lines around the blocks that are in one.
+    lines: Vec<Line>,
+    links: usize,
+    forms: usize,
+    line: Line,
+    /// The space that the next block leaves above it.
+    gap: usize,
+    /// Whether what came last keeps what follows close, as a heading does.
+    close: bool,
+    /// Whether nothing came yet in a block of code.
+    fresh: bool,
+    /// The text since the last change of style or line, and where it starts.
+    run: Vec<u8>,
+    run_x: usize,
+}
+
+/// `images` has the images' sizes, and `sheets` the style sheets that the page links to. In a tree each node is visited at
+/// most twice, on the way in and on the way out, so the steps are enough.
+#[total]
+pub fn lay_out(doc: &Document, widths: &[u8], images: &[u8], view: View, sheets: &[Vec<u8>], base: &[u8]) -> Drawing
+    ensures { all_sound result.items ≡ true }
+{
+    let styles = styles(doc, view, sheets, base);
+    let sizes = sizes(doc, &styles, widths, images);
+    let body = look_at(&styles.looks, styles.body);
+    let is_strict = body.shape > 0 && body.shape <= styles.shapes.len() && styles.shapes[body.shape - 1].strict;
+    let is_sized = styles.sized;
+    let canvas = if styles.canvas > 0 { tint(styles.canvas, WHITE) } else { 0 };
+    let mut page = Page {
+        widths,
+        images,
+        base,
+        styles,
+        sizes,
+        items: Vec::new(),
+        blocks: Vec::new(),
+        moves: Vec::new(),
+        tables: Vec::new(),
+        lines: Vec::new(),
+        links: 0,
+        forms: 0,
+        line: Line { y: if is_strict { TOP } else { TOP + 8 }, ..NO_LINE },
+        gap: 0,
+        close: false,
+        fresh: false,
+        run: Vec::new(),
+        run_x: 0,
+    };
+    if view.styled {
+        ask_sheets(doc, view, &mut page);
+    }
+    // The body's margin is 8 pixels, unless the page says otherwise.
+    let left = view.width.saturating_sub(view.column) / 2;
+    let plain = Style {
+        look: PLAIN,
+        indent: if is_sized { 0 } else { left.saturating_sub(8) },
+        right: if is_sized { view.width } else { left.saturating_add(view.column).saturating_add(8) },
+        wide: if is_sized { view.width } else { view.width.saturating_sub(40).max(left.saturating_add(view.column)) },
+        link: 0,
+        element: 0,
+        form: 0,
+        number: 0,
+        block: 0,
+        slotted: false,
+        lanes: false,
+        behind: if canvas > 0 { canvas.saturating_sub(2) } else { WHITE },
+        marked: 0,
+        rows: 0,
+    };
+    let mut visits = Vec::new();
+    visits.push((0, false, plain));
+    for _ in 0..doc.len().saturating_mul(2) {
+        step(doc, &mut visits, &mut page);
+    }
+    close(&mut page, plain);
+    let (moves, blocks) = settle(&page);
+    Drawing { items: page.items, blocks, moves, canvas, sized: is_sized }
+}
+
+const WHITE: usize = 0xff_ffff;
+
+#[total]
+fn ask_sheets(doc: &Document, view: View, page: &mut Page)
+    requires { Good page.old }
+    ensures { Good page.new }
+{
+    let mut count: usize = 0;
+    for i in 0..doc.len() {
+        let node = doc.node(i);
+        if count < SHEETS && same(&node.name, b"link") {
+            if let Some(url) = sheet_url(node, view, page.base) {
+                page.items.push(Item::Sheet { url });
+                count = count.saturating_add(1);
+            }
+        }
+    }
+}
+
+/// Adds up the moves: how far each item goes, and the blocks where they end.
+#[total]
+fn settle(page: &Page) -> (Vec<(usize, usize)>, Vec<Block>) {
+    // Where a move starts and ends, and how far it goes.
+    let mut items = Vec::new();
+    let mut blocks = Vec::new();
+    for _ in 0..page.items.len().saturating_add(1) {
+        items.push((0, 0));
+    }
+    for _ in 0..page.blocks.len().saturating_add(1) {
+        blocks.push((0, 0));
+    }
+    for &one in &page.moves {
+        add_move(&mut items, one.items, one);
+        add_move(&mut blocks, one.blocks, one);
+    }
+    let mut moves = Vec::new();
+    let mut now = (0, 0);
+    for i in 0..page.items.len() {
+        if i < items.len() {
+            now = (items[i].0.wrapping_add(now.0), items[i].1.wrapping_add(now.1));
+        }
+        moves.push(now);
+    }
+    let mut placed = Vec::new();
+    let mut now = (0, 0);
+    for i in 0..page.blocks.len() {
+        if i < blocks.len() && i < page.blocks.len() {
+            now = (blocks[i].0.wrapping_add(now.0), blocks[i].1.wrapping_add(now.1));
+            let block = page.blocks[i];
+            placed.push(Block { x: block.x.saturating_add(now.0), y: height(block.y, now.1), ..block });
+        }
+    }
+    (moves, placed)
+}
+
+/// Where something at `y` in the walk is in the page, once it moves down.
+#[total]
+pub fn height(y: usize, down: usize) -> usize {
+    y.saturating_add(down).saturating_sub(TOP)
+}
+
+#[total]
+fn add_move(steps: &mut Vec<(usize, usize)>, range: (usize, usize), one: Move) {
+    let (from, to) = range;
+    if from >= to || to >= steps.len() {
+        return;
+    }
+    steps[from] = (steps[from].0.wrapping_add(one.right), steps[from].1.wrapping_add(one.down));
+    steps[to] = (steps[to].0.wrapping_sub(one.right), steps[to].1.wrapping_sub(one.down));
+}
+
+/// A visit is a node's index, whether its children are done, and the style around it. On the way out it is the style
+/// inside.
+#[total]
+fn step(doc: &Document, visits: &mut Vec<(usize, bool, Style)>, page: &mut Page)
+    requires { Waiting visits.old (length doc.now.nodes) × Good page.old }
+    ensures { Waiting visits.new (length doc.now.nodes) × Good page.new }
+{
+    let Some((at, leaving, style)) = visits.pop() else {
+        return;
+    };
+    let node = doc.node(at);
+    if leaving {
+        leave(page, at, &node.name, style);
+        return;
+    }
+    let look = look_at(&page.styles.looks, at);
+    if node.name.len() == 0 {
+        words(page, style, &node.text);
+    }
+    if look.hidden {
+        return;
+    }
+    let inside = enter(page, doc, at, node, Style { look, ..style });
+    if is_field(&node.name) {
+        return;
+    }
+    visits.push((at, true, inside));
+    push_children(doc, visits, &node.children, inside);
+}
+
+/// A piece of text, which gets a slot of its own right inside a `flex` or a `grid`.
+#[total]
+fn words(page: &mut Page, style: Style, bytes: &[u8])
+    requires { Good page.old }
+    ensures { Good page.new }
+{
+    if !style.lanes {
+        add_text(page, style, bytes);
+    } else if !is_empty(bytes) && !style.look.title {
+        let style = slot(page, style);
+        add_text(page, style, bytes);
+        end_cell(page, style, 0);
+    }
+}
+
+#[total]
+fn is_empty(bytes: &[u8]) -> bool {
+    for &byte in bytes {
+        if byte > b' ' {
+            return false;
+        }
+    }
+    true
+}
+
+#[total]
+fn shape_at(styles: &Styles, at: usize, name: &[u8]) -> Shape {
+    let index = look_at(&styles.looks, at).shape;
+    if index > 0 && index <= styles.shapes.len() { styles.shapes[index - 1] } else { plain_shape(name, at == styles.body) }
+}
+
+// ---- Sizes
+
+/// Each child comes after its parent, so from the last node to the first a node's children are done before it.
+#[total]
+fn sizes(doc: &Document, styles: &Styles, widths: &[u8], images: &[u8]) -> Vec<Size> {
+    let mut sizes = Vec::new();
+    for _ in 0..doc.len() {
+        sizes.push(NOTHING);
+    }
+    let mut i = doc.len();
+    while i > 0 {
+        i -= 1;
+        if i < doc.len() && i < sizes.len() {
+            let size = size(doc, styles, widths, images, &sizes, i);
+            sizes[i] = size;
+        }
+    }
+    sizes
+}
+
+#[total]
+fn size(doc: &Document, styles: &Styles, widths: &[u8], images: &[u8], sizes: &[Size], at: usize) -> Size
+    requires { at < length doc.now.nodes }
+{
+    let node = doc.node(at);
+    let look = look_at(&styles.looks, at);
+    let name = node.name.as_slice();
+    if name.len() == 0 && node.text.len() > 0 {
+        return text_size(widths, look, &node.text, at);
+    }
+    let shape = shape_at(styles, at, name);
+    let is_row = same(name, b"tr");
+    let is_aside = is_row || shape.inner == Inner::Row || shape.inner == Inner::Grid;
+    let gap = if is_row { 0 } else { pixels(shape.across, 0).saturating_mul(1000) };
+    let mut all = Size { end: at.saturating_add(1), ..NOTHING };
+    let mut line: usize = 0;
+    let mut choice: usize = 0;
+    for &child in &node.children {
+        if child < sizes.len() && child < doc.len() {
+            let size = sizes[child];
+            let name = &doc.node(child).name;
+            all.end = all.end.max(size.end);
+            all.digit = all.digit || size.digit;
+            all.other = all.other || size.other;
+            choice = choice.max(size.most);
+            if name.len() > 0 && look_at(&styles.looks, child).hidden {
+                continue;
+            }
+            let between = if is_row && !is_drawn(styles, child) { BETWEEN } else { gap };
+            if is_row {
+                all.least = all.least.saturating_add(size.least).saturating_add(between);
+            } else {
+                all.least = all.least.max(size.least);
+            }
+            let is_block = name.len() > 0 && shape_at(styles, child, name).outer == Outer::Block;
+            if is_aside {
+                if size.most > 0 {
+                    line = line.saturating_add(size.most).saturating_add(between).saturating_add(if is_row { 0 } else { 1000 });
+                }
+            } else if is_block || same(name, b"br") {
+                all.most = all.most.max(line).max(size.most);
+                line = 0;
+            } else {
+                line = line.saturating_add(size.most);
+            }
+        }
+    }
+    all.most = all.most.max(line.saturating_sub(gap));
+    if look.hidden {
+        return Size { end: all.end, ..NOTHING };
+    }
+    let extra = around(shape, 0).saturating_mul(1000);
+    let sides = side(shape.margin.left, 0).saturating_add(side(shape.margin.right, 0)).saturating_mul(1000);
+    let all = match name {
+        b"img" => {
+            let (width, _, known) = image_size(images, &node.attributes, look.order, shape, 0);
+            let width = if known { width.saturating_mul(1000) } else { 0 };
+            Size { least: width.min(80_000), most: width.saturating_add(8000), other: true, ..all }
+        }
+        b"input" | b"button" | b"select" | b"textarea" => {
+            let field = describe(node);
+            let width = match field.kind {
+                // What is inside was measured already, and measuring it again at each level could take forever.
+                b's' | b'b' if all.most > 0 => all.most.saturating_add(28_000),
+                b's' | b'b' => {
+                    let look = Look { font: BODY, size: 15, ..PLAIN };
+                    measure(widths, look, &label(doc, node, at, 0, field.kind)).saturating_add(28_000)
+                }
+                b'o' => choice.min(400_000).saturating_add(48_000),
+                _ => field.width.saturating_mul(1000),
+            };
+            Size { least: width.min(120_000), most: width.saturating_add(8000), other: true, ..all }
+        }
+        _ => {
+            let fixed = match shape.width {
+                Some(width) if width.part == 0 && width.px > 0 && shape.outer != Outer::Inline => {
+                    pixels(width, 0).saturating_mul(1000).saturating_add(if shape.whole { 0 } else { extra })
+                }
+                _ => 0,
+            };
+            let (mut least, mut most) = (all.least.saturating_add(extra), all.most.saturating_add(extra));
+            if fixed > 0 {
+                least = fixed;
+                most = fixed;
+            }
+            if let Some(limit) = shape.most {
+                if limit.part == 0 {
+                    most = most.min(pixels(limit, 0).saturating_mul(1000).saturating_add(if shape.whole { 0 } else { extra }));
+                    least = least.min(most);
+                }
+            }
+            Size { least, most, ..all }
+        }
+    };
+    Size { least: all.least.saturating_add(sides), most: all.most.saturating_add(sides), ..all }
+}
+
+/// The pixels that an element's padding and border take from its width.
+#[total]
+fn around(shape: Shape, room: usize) -> usize {
+    pixels(shape.padding.left, room)
+        .saturating_add(pixels(shape.padding.right, room))
+        .saturating_add(thickness(shape.border.left))
+        .saturating_add(thickness(shape.border.right))
+}
+
+#[total]
+fn side(margin: Option<Length>, room: usize) -> usize {
+    match margin {
+        Some(length) => pixels(length, room),
+        None => 0,
+    }
+}
+
+/// Whether the page draws a cell, so that the space around its text is the page's.
+#[total]
+fn is_drawn(styles: &Styles, cell: usize) -> bool {
+    let index = look_at(&styles.looks, cell).shape;
+    if index == 0 || index > styles.shapes.len() {
+        return false;
+    }
+    let shape = styles.shapes[index - 1];
+    around(shape, 100) > 0 || shape.padding.top.px > 0 || thickness(shape.border.bottom) > 0 || shape.back > 0
+}
+
+#[total]
+fn text_size(widths: &[u8], look: Look, bytes: &[u8], at: usize) -> Size {
+    let mut size = Size { end: at.saturating_add(1), ..NOTHING };
+    let mut line: usize = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let end = word_end(bytes, i);
+        if end == i {
+            if look.raw && bytes[i] == b'\n' {
+                line = 0;
+            } else if look.raw || i == 0 || bytes[i - 1] > b' ' {
+                line = line.saturating_add(measure(widths, look, b" "));
+            }
+            i += 1;
+        } else {
+            let width = measure(widths, look, &bytes[i..end]);
+            size.least = size.least.max(width);
+            line = line.saturating_add(width);
+            for &byte in &bytes[i..end] {
+                size.digit = size.digit || byte.is_ascii_digit();
+                size.other = size.other || !(byte.is_ascii_digit() || is_in(byte, b".,:%+-$()/"));
+            }
+            i = end;
+        }
+        size.most = size.most.max(line);
+    }
+    if look.unbroken {
+        size.least = size.most;
+    }
+    if look.title { Size { end: size.end, ..NOTHING } } else { size }
+}
+
+#[total]
+fn font(look: Look) -> usize {
+    if look.font == BODY && look.bold { BOLD } else { look.font }
+}
+
+// ---- Elements
+
+/// The first child ends on top, so it is visited first.
+#[total]
+fn push_children(doc: &Document, visits: &mut Vec<(usize, bool, Style)>, children: &[usize], style: Style)
+    requires { Waiting visits.old (length doc.now.nodes) × Below children.now (length doc.now.nodes) }
+    ensures { Waiting visits.new (length doc.now.nodes) }
+{
+    let mut number: usize = 0;
+    let mut style = style;
+    if style.number > 0 {
+        for &child in children {
+            if is_item(doc, child) {
+                number = number.saturating_add(1);
+            }
+        }
+    }
+    let mut k = children.len();
+    while k > 0 {
+        k -= 1;
+        style.number = number;
+        visits.push((children[k], false, style));
+        if number > 0 && is_item(doc, children[k]) {
+            number -= 1;
+        }
+    }
+}
+
+#[total]
+fn is_item(doc: &Document, i: usize) -> bool {
+    i < doc.len() && same(&doc.node(i).name, b"li")
+}
+
+/// What an element's start does, and the style inside it. `style` has the element's own look.
+#[total]
+fn enter(page: &mut Page, doc: &Document, at: usize, node: &Node, style: Style) -> Style
+    requires { Good page.old }
+    ensures { Good page.new }
+{
+    let name = node.name.as_slice();
+    if name.len() == 0 && at > 0 {
+        return style;
+    }
+    let tag = node.attributes.as_slice();
+    let mut style = style;
+    if let Some(element) = number_of(tag, b"tutu-id") {
+        style.element = element;
+    }
+    let number = style.number;
+    style.number = 0;
+    style.block = 0;
+    style.slotted = false;
+    if style.lanes {
+        style = slot(page, style);
+    }
+    let shape = shape_at(&page.styles, at, name);
+    if same(name, b"img") || is_field(name) {
+        if shape.outer == Outer::Block && !style.slotted {
+            block(page, style, side(shape.margin.top, 0), shape.strict);
+            if shape.margin.left.is_none() && shape.margin.right.is_none() {
+                style.look.align = CENTER;
+            }
+        }
+        if same(name, b"img") {
+            image(page, tag, style, shape);
+        } else {
+            field(page, doc, at, style, shape);
+            if style.slotted {
+                end_cell(page, style, 0);
+            } else if shape.outer == Outer::Block {
+                block(page, style, side(shape.margin.bottom, 0), shape.strict);
+            }
+        }
+        return style;
+    }
+    match name {
+        b"table" => return table(doc, page, at, style, shape),
+        b"tr" if shape.outer == Outer::Part => return row(page, style, shape),
+        b"td" | b"th" if shape.outer == Outer::Part => return cell(page, at, tag, style, shape),
+        b"thead" | b"tbody" | b"tfoot" => {
+            if shape.back > 0 {
+                style.rows = tint(shape.back, style.behind);
+                style.behind = over(shape.back, style.behind);
+            }
+            return style;
+        }
+        b"a" => {
+            if let Some(url) = linked(page, tag, b"href") {
+                page.items.push(Item::Link { url });
+                page.links = page.links.saturating_add(1);
+                style.link = page.links;
+            }
+        }
+        b"meta" => forward(page, style, &attribute(tag, b"content").unwrap_or(Vec::new())),
+        b"br" => {
+            if page.line.open {
+                close(page, style);
+            } else {
+                page.gap = page.gap.saturating_add(style.look.line);
+            }
+        }
+        _ => {}
+    }
+    let size = if at < page.sizes.len() { page.sizes[at] } else { NOTHING };
+    if style.slotted || shape.outer == Outer::Block {
+        style = open_block(page, shape, style, None);
+    } else if shape.outer == Outer::Atom {
+        style = open_atom(page, shape, style, size);
+    } else {
+        push_aside(page, style, side(shape.margin.left, 0).saturating_add(pixels(shape.padding.left, 0)), shape.back > 0);
+        if shape.back > 0 {
+            style.marked = tint(shape.back, style.behind);
+            style.behind = over(shape.back, style.behind);
+        }
+    }
+    if shape.inner != Inner::Flow && name.len() > 0 {
+        close(page, style);
+        page.line.y = page.line.y.saturating_add(page.gap);
+        page.gap = 0;
+        let table = lanes(doc, page, node, style, shape);
+        page.tables.push(table);
+        style.lanes = true;
+        return style;
+    }
+    match name {
+        b"form" => {
+            let action = attribute(tag, b"action").unwrap_or(Vec::new());
+            let to = if action.len() == 0 { address::parse(page.base) } else { address::resolve(page.base, &action) };
+            style.form = 0;
+            if let Some(url) = to {
+                let post = same(&attribute(tag, b"method").unwrap_or(Vec::new()), b"post");
+                page.items.push(Item::Form { post, url });
+                page.forms = page.forms.saturating_add(1);
+                style.form = page.forms;
+            }
+        }
+        b"hr" if style.block == 0 => {
+            close(page, style);
+            page.line.y = page.line.y.saturating_add(page.gap);
+            page.gap = 0;
+            let width = style.right.saturating_sub(style.indent);
+            page.items.push(Item::Rule { x: style.indent, y: page.line.y, width, strong: false });
+        }
+        b"ol" => style.number = 1,
+        b"li" if shape.outer == Outer::Block && !style.slotted => {
+            open(page, style);
+            if style.look.unmarked {
+                return style;
+            }
+            if number > 0 {
+                mark(page, style, number);
+            } else {
+                page.items.push(Item::Bullet { x: style.indent.saturating_sub(24), y: page.line.y, dark: is_dark(style.behind) });
+            }
+        }
+        b"pre" => page.fresh = true,
+        _ => {}
+    }
+    style
+}
+
+#[total]
+fn is_dark(color: usize) -> bool {
+    light(color) < 128
+}
+
+/// Leaves some space in a line, for the margin or the padding of what is in it.
+#[total]
+fn push_aside(page: &mut Page, style: Style, width: usize, is_first: bool)
+    requires { Good page.old }
+    ensures { Good page.new }
+{
+    if width == 0 {
+        return;
+    }
+    if is_first {
+        open(page, style);
+    }
+    flush(page, style);
+    if page.line.open {
+        let width = width.saturating_mul(1000);
+        page.line.x = page.line.x.saturating_add(width);
+        page.line.tail = page.line.tail.saturating_add(width);
+    }
+}
+
+/// What an element's end does. `style` is the one inside it.
+#[total]
+fn leave(page: &mut Page, at: usize, name: &[u8], style: Style)
+    requires { Good page.old }
+    ensures { Good page.new }
+{
+    if name.len() == 0 && at > 0 {
+        return;
+    }
+    let shape = shape_at(&page.styles, at, name);
+    if same(name, b"img") {
+        if style.slotted {
+            end_cell(page, style, 0);
+        } else if shape.outer == Outer::Block {
+            block(page, style, side(shape.margin.bottom, 0), shape.strict);
+        }
+        return;
+    }
+    match name {
+        b"tr" if shape.outer == Outer::Part => {
+            end_row(page, style);
+            return;
+        }
+        b"td" | b"th" if shape.outer == Outer::Part => {
+            let below = pixels(shape.padding.bottom, 0).saturating_add(thickness(shape.border.bottom));
+            end_cell(page, style, below);
+            return;
+        }
+        b"thead" | b"tbody" | b"tfoot" => return,
+        _ => {}
+    }
+    if same(name, b"table") || style.lanes {
+        close(page, style);
+        if style.lanes {
+            stand(page, shape, style);
+            end_row(page, style);
+        }
+        page.tables.pop();
+        page.gap = 0;
+    }
+    if style.slotted || shape.outer == Outer::Block || same(name, b"table") {
+        close_block(page, shape, style);
+        if style.slotted {
+            end_cell(page, style, 0);
+        } else {
+            page.close = heading(name).is_some() && look_at(&page.styles.looks, at).shape == 0;
+        }
+    } else if shape.outer == Outer::Atom {
+        close_atom(page, shape, style);
+    } else {
+        push_aside(page, style, side(shape.margin.right, 0).saturating_add(pixels(shape.padding.right, 0)), false);
+    }
+}
+
+// ---- Blocks
+
+/// Where an element's border starts in the room that it has, and how wide it is.
+#[total]
+fn span(shape: Shape, style: Style, natural: Option<usize>) -> (usize, usize) {
+    let room = style.right.saturating_sub(style.indent);
+    let left = side(shape.margin.left, room);
+    let free = room.saturating_sub(left).saturating_sub(side(shape.margin.right, room));
+    let extra = around(shape, room);
+    let more = if shape.whole { 0 } else { extra };
+    let mut width = natural.unwrap_or(free);
+    if let Some(wanted) = shape.width {
+        if !style.slotted && (wanted.px != 0 || wanted.part != 0) {
+            width = pixels(wanted, room).saturating_add(more);
+        }
+    }
+    if let Some(most) = shape.most {
+        if !style.slotted || most.part == 0 {
+            width = width.min(pixels(most, room).saturating_add(more));
+        }
+    }
+    if let Some(least) = shape.least {
+        width = width.max(pixels(least, room).saturating_add(more));
+    }
+    let width = width.max(extra).min(free);
+    let rest = free.saturating_sub(width);
+    let shift = match (shape.margin.left.is_none(), shape.margin.right.is_none()) {
+        (true, true) => rest / 2,
+        (true, false) => rest,
+        (false, true) => 0,
+        (false, false) => if style.look.align == MIDDLE { rest / 2 } else { 0 },
+    };
+    (left.saturating_add(shift), width)
+}
+
+/// Whether an element has anything to draw, or a height of its own.
+#[total]
+fn is_boxed(shape: Shape) -> bool {
+    shape.back > 0
+        || shape.height > 0
+        || pixels(shape.padding.top, 0) > 0
+        || pixels(shape.padding.bottom, 0) > 0
+        || thickness(shape.border.top) > 0
+        || thickness(shape.border.bottom) > 0
+        || thickness(shape.border.left) > 0
+        || thickness(shape.border.right) > 0
+}
+
+/// Starts an element on a line of its own. `natural` is its width if it doesn't fill the room.
+#[total]
+fn open_block(page: &mut Page, shape: Shape, style: Style, natural: Option<usize>) -> Style
+    requires { Good page.old }
+    ensures { Good page.new }
+{
+    block(page, style, side(shape.margin.top, 0), shape.strict);
+    let (left, width) = span(shape, style, natural);
+    if is_boxed(shape) {
+        // A line that has just a list's mark starts again inside.
+        if page.line.open {
+            page.line.y = page.line.y.saturating_sub(page.line.above);
+            page.line.open = false;
+        }
+        page.line.y = page.line.y.saturating_add(page.gap);
+        page.gap = 0;
+    }
+    let is_own = shape.width.is_some() || shape.most.is_some() || style.slotted || natural.is_some();
+    let inside = inside(page, shape, Style { indent: style.indent.saturating_add(left), ..style }, width);
+    Style { wide: if is_own || inside.block > 0 { inside.right } else { style.wide.max(inside.right) }, ..inside }
+}
+
+/// Draws an element from where the page is, and returns the style of what it holds.
+#[total]
+fn inside(page: &mut Page, shape: Shape, style: Style, width: usize) -> Style
+    requires { Good page.old }
+    ensures { Good page.new }
+{
+    let mut style = style;
+    let x = style.indent;
+    let room = width;
+    style.marked = 0;
+    if is_boxed(shape) {
+        let behind = style.behind;
+        if shape.back == 1 {
+            style.behind = WHITE;
+        } else if shape.back > 1 {
+            style.behind = over(shape.back, style.behind);
+        }
+        add_block(page, shape, style, behind, x, width);
+        style.block = page.blocks.len();
+        let above = pixels(shape.padding.top, room).saturating_add(thickness(shape.border.top));
+        page.line.y = page.line.y.saturating_add(above);
+        page.close = above == 0;
+    }
+    let before = pixels(shape.padding.left, room).saturating_add(thickness(shape.border.left));
+    let after = pixels(shape.padding.right, room).saturating_add(thickness(shape.border.right));
+    style.indent = x.saturating_add(before);
+    style.right = x.saturating_add(width).saturating_sub(after).max(style.indent.saturating_add(1));
+    style
+}
+
+/// Adds the block of an element, whose height is still to come. `behind` is the color behind it.
+#[total]
+fn add_block(page: &mut Page, shape: Shape, style: Style, behind: usize, x: usize, width: usize)
+    requires { Good page.old }
+    ensures { Good page.new }
+{
+    let mut border = [(0, 0); 4];
+    let sides = [shape.border.top, shape.border.right, shape.border.bottom, shape.border.left];
+    for i in 0..4 {
+        if i < 4 {
+            let color = if sides[i].color == 1 { style.look.color } else { sides[i].color };
+            let color = if color < 2 { color } else { tint(color, style.behind) };
+            border[i] = (thickness(sides[i]), color);
+        }
+    }
+    let back = if shape.back < 2 { shape.back } else { tint(shape.back, behind) };
+    page.blocks.push(Block { x, y: page.line.y, width, height: 0, back, radius: shape.radius, border });
+}
+
+/// Ends the padding and the border of an element, and its block.
+#[total]
+fn end_inside(page: &mut Page, shape: Shape, style: Style)
+    requires { Good page.old }
+    ensures { Good page.new }
+{
+    if style.block == 0 || style.block > page.blocks.len() {
+        return;
+    }
+    let below = pixels(shape.padding.bottom, 0).saturating_add(thickness(shape.border.bottom));
+    if below > 0 {
+        page.line.y = page.line.y.saturating_add(page.gap);
+        page.gap = 0;
+    }
+    page.line.y = page.line.y.saturating_add(below);
+    let top = page.blocks[style.block - 1].y;
+    let more = if shape.whole { 0 } else { below.saturating_add(pixels(shape.padding.top, 0)).saturating_add(thickness(shape.border.top)) };
+    if shape.height > 0 {
+        page.line.y = page.line.y.max(top.saturating_add(shape.height).saturating_add(more));
+    }
+    page.blocks[style.block - 1].height = page.line.y.saturating_sub(top);
+}
+
+#[total]
+fn close_block(page: &mut Page, shape: Shape, style: Style)
+    requires { Good page.old }
+    ensures { Good page.new }
+{
+    close(page, style);
+    end_inside(page, shape, style);
+    page.gap = page.gap.max(side(shape.margin.bottom, 0));
+}
+
+/// Starts a block in a line. Its first line and the one around it have the same baseline.
+#[total]
+fn open_atom(page: &mut Page, shape: Shape, style: Style, size: Size) -> Style
+    requires { Good page.old }
+    ensures { Good page.new }
+{
+    let room = style.right.saturating_sub(style.indent);
+    let (before, after) = (side(shape.margin.left, room), side(shape.margin.right, room));
+    // A pixel more, for what the thousandths left out.
+    let natural = (size.most / 1000).saturating_add(1).saturating_sub(side(shape.margin.left, 0)).saturating_sub(side(shape.margin.right, 0));
+    let (_, width) = span(shape, Style { look: Look { align: LEFT, ..style.look }, ..style }, Some(natural));
+    if shape.floats {
+        page.line.space = false;
+    }
+    let above = pixels(shape.padding.top, room).saturating_add(thickness(shape.border.top)).saturating_add(over_baseline(style.look));
+    let needs = above.saturating_add(side(shape.margin.top, 0));
+    let x = place(page, style, before.saturating_add(width).saturating_add(after), 0, 0);
+    page.line.grown = page.line.grown.max(needs.saturating_sub(page.line.above));
+    let line = page.line;
+    page.lines.push(line);
+    page.line = Line { y: line.y.saturating_sub(above), items: page.items.len(), blocks: page.blocks.len(), ..NO_LINE };
+    page.gap = 0;
+    let mut style = inside(page, shape, Style { indent: x.saturating_add(before), slotted: false, ..style }, width);
+    page.close = true;
+    style.wide = style.right;
+    style
+}
+
+#[total]
+fn close_atom(page: &mut Page, shape: Shape, style: Style)
+    requires { Good page.old }
+    ensures { Good page.new }
+{
+    close(page, style);
+    end_inside(page, shape, style);
+    let end = page.line.y.saturating_add(page.gap).saturating_add(side(shape.margin.bottom, 0));
+    if let Some(line) = page.lines.pop() {
+        page.line = Line { bottom: line.bottom.max(end), space: false, ..line };
+    }
+    page.gap = 0;
+    page.close = false;
+}
+
+/// The URL in an attribute, if it is one that a page may lead to.
+#[total]
+fn linked(page: &Page, tag: &[u8], name: &[u8]) -> Option<Vec<u8>>
+    ensures { (url : List ℕ) → result ≡ Some url → is_url url ≡ true }
+{
+    address::resolve(page.base, &attribute(tag, name)?)
+}
+
+/// A page may send its reader elsewhere, as `<meta http-equiv=refresh content="0; url=https://a.com">` does. Here it is
+/// a link, so that only the user leaves a page.
+#[total]
+fn forward(page: &mut Page, style: Style, content: &[u8])
+    requires { Good page.old }
+    ensures { Good page.new }
+{
+    if content.len() == 0 || !content[0].is_ascii_digit() {
+        return;
+    }
+    let mut start = 0;
+    while start < content.len() && skip(content, start, b"url=") == start {
+        start += 1;
+    }
+    if start == content.len() {
+        return;
+    }
+    start = skip(content, start, b"url=");
+    let mut stop = content.len();
+    if start < stop && (content[start] == b'\'' || content[start] == b'"') {
+        start += 1;
+        if start < stop && content[stop - 1] == content[start - 1] {
+            stop -= 1;
+        }
+    }
+    if let Some(url) = address::resolve(page.base, &content[start..stop]) {
+        page.items.push(Item::Link { url });
+        page.links = page.links.saturating_add(1);
+        add_text(page, Style { link: page.links, ..style }, "Esta página lleva a otra: seguir".as_bytes());
+        block(page, style, 16, false);
+    }
+}
+
+// ---- Images and fields
+
+/// An image hangs from the top of its line. One of a pixel or two, which only counts visits, is left out.
+#[total]
+fn image(page: &mut Page, tag: &[u8], style: Style, shape: Shape)
+    requires { Good page.old }
+    ensures { Good page.new }
+{
+    let order = style.look.order;
+    let room = style.right.saturating_sub(style.indent).max(1);
+    let (width, height, known) = image_size(page.images, tag, order, shape, room);
+    if known && (width <= 2 || height <= 2) {
+        return;
+    }
+    let mut found = linked(page, tag, b"src");
+    if found.is_none() {
+        found = linked(page, tag, b"data-src");
+    }
+    let (_, lost) = size_at(page.images, order);
+    if known && lost != 1 {
+        if let Some(url) = found {
+            let shown = width.min(room);
+            let height = if width > room { height.saturating_mul(room) / width } else { height };
+            let x = place(page, style, shown, 0, 8000);
+            let above = if height < 24 { height.saturating_sub(4) } else { page.line.above };
+            page.line.bottom = page.line.bottom.max(page.line.y.saturating_add(height).saturating_sub(above));
+            let (link, element) = (style.link, style.element);
+            let y = page.line.y.saturating_sub(above);
+            page.items.push(Item::Image { order, link, element, x, y, width: shown, height, url });
+            return;
+        }
+    } else if let Some(url) = found {
+        page.items.push(Item::Image { order, link: 0, element: 0, x: 0, y: page.line.y, width: 0, height: 0, url });
+    }
+    let look = Look { gray: true, ..style.look };
+    add_text(page, Style { look, ..style }, &attribute(tag, b"alt").unwrap_or(Vec::new()));
+}
+
+/// The size that an image asks for, from its style, its tag and the file if it came, and whether it is known. Without a
+/// `room`, a part of it isn't.
+#[total]
+fn image_size(images: &[u8], tag: &[u8], order: usize, shape: Shape, room: usize) -> (usize, usize, bool) {
+    let (width, height) = size_at(images, order);
+    let (mut width, mut height, mut known) = match (number_of(tag, b"width"), number_of(tag, b"height")) {
+        (Some(w), Some(h)) => (w, h, true),
+        (Some(w), None) if width > 0 => (w, height.saturating_mul(w) / width, true),
+        (None, Some(h)) if height > 0 && width > 0 => (width.saturating_mul(h) / height, h, true),
+        _ => (width, height, width > 0),
+    };
+    let asked = match shape.width {
+        Some(length) => pixels(length, room),
+        None => 0,
+    };
+    if asked > 0 {
+        height = if shape.height > 0 { shape.height } else if width > 0 { height.saturating_mul(asked) / width } else { 0 };
+        known = known || shape.height > 0;
+        width = asked;
+    } else if shape.height > 0 && height > 0 {
+        width = width.saturating_mul(shape.height) / height;
+        height = shape.height;
+    }
+    if let Some(most) = shape.most {
+        let most = pixels(most, room);
+        if most > 0 && width > most {
+            height = height.saturating_mul(most) / width;
+            width = most;
+        }
+    }
+    (width, height, known)
+}
+
+#[total]
+fn size_at(images: &[u8], order: usize) -> (usize, usize) {
+    if order >= IMAGES || images.len() < IMAGES * 4 {
+        return (0, 1);
+    }
+    let at = order * 4;
+    (images[at] as usize + images[at + 1] as usize * 256, images[at + 2] as usize + images[at + 3] as usize * 256)
+}
+
+/// Makes room for `width` pixels in the line, down to `below` its baseline, and returns where they start. `tail` is the
+/// space after them, in thousandths.
+#[total]
+fn place(page: &mut Page, style: Style, width: usize, below: usize, tail: usize) -> usize
+    requires { Good page.old }
+    ensures { Good page.new }
+{
+    open(page, style);
+    if page.line.space && page.line.used {
+        page.line.x = page.line.x.saturating_add(if tail > 0 { tail } else { measure(page.widths, style.look, b" ") });
+    }
+    if page.line.used && page.line.x.saturating_add(width.saturating_mul(1000)) > style.right.saturating_mul(1000).saturating_add(SLACK) {
+        new_line(page, style);
+    }
+    let x = page.line.x / 1000;
+    page.line.x = page.line.x.saturating_add(width.saturating_mul(1000)).saturating_add(tail);
+    page.line.tail = tail;
+    page.line.used = true;
+    page.line.space = false;
+    page.line.bottom = page.line.bottom.max(page.line.y.saturating_add(below));
+    x
+}
+
+/// What a field looks like, but for the text that its width may depend on.
+#[total]
+fn describe(node: &Node) -> Field {
+    let tag = node.attributes.as_slice();
+    let mut kind = Vec::new();
+    for &byte in &attribute(tag, b"type").unwrap_or(Vec::new()) {
+        kind.push(byte.to_ascii_lowercase());
+    }
+    let kind = match (node.name.as_slice(), kind.as_slice()) {
+        (b"textarea", _) => b'a',
+        (b"select", _) => b'o',
+        (_, b"button") | (_, b"reset") => b'b',
+        (b"button", _) | (_, b"submit") | (_, b"image") => b's',
+        (_, b"password") => b'p',
+        (_, b"checkbox") => b'c',
+        (_, b"radio") => b'r',
+        (_, b"file") => b'f',
+        (_, b"hidden") => b'h',
+        _ => b't',
+    };
+    let size = number_of(tag, if kind == b'a' { b"cols" } else { b"size" });
+    let width = match kind {
+        b'c' | b'r' => 18,
+        b'h' => 0,
+        b'a' => size.unwrap_or(58).max(10).min(200) * 8 + 16,
+        b'f' => 220,
+        _ => size.unwrap_or(30).max(3).min(80) * 9 + 16,
+    };
+    let height = match kind {
+        b'c' | b'r' => 18,
+        b'h' => 0,
+        b'a' => number_of(tag, b"rows").unwrap_or(3).max(2).min(30) * 22 + 12,
+        _ => 32,
+    };
+    let checked = attribute(tag, b"checked").is_some();
+    Field { kind, checked, disabled: attribute(tag, b"disabled").is_some() || kind == b'f', width, height }
+}
+
+#[total]
+fn field(page: &mut Page, doc: &Document, at: usize, style: Style, shape: Shape)
+    requires { Good page.old }
+    ensures { Good page.new }
+{
+    if at >= doc.len() || at >= page.sizes.len() {
+        return;
+    }
+    let node = doc.node(at);
+    let tag = node.attributes.as_slice();
+    let size = page.sizes[at];
+    let mut field = describe(node);
+    let room = style.right.saturating_sub(style.indent);
+    let sides = side(shape.margin.left, 0).saturating_add(side(shape.margin.right, 0));
+    field.width = (size.most / 1000).saturating_sub(8).saturating_sub(sides).min(room);
+    if field.kind != b'c' && field.kind != b'r' && field.kind != b'h' {
+        let is_button = field.kind == b's' || field.kind == b'b';
+        let asked = pixels(shape.width.unwrap_or(ZERO), room);
+        if asked > 0 {
+            // A button's width may be only for its icon, which isn't seen.
+            field.width = asked.max(if is_button { field.width } else { 24 }).min(room);
+        } else if style.slotted && !is_button {
+            field.width = room;
+        }
+    }
+    let name = cleaned(&attribute(tag, b"name").unwrap_or(Vec::new()));
+    let value = if field.kind == b'a' {
+        kept_lines(&inner_text(doc, at + 1, size.end))
+    } else {
+        cleaned(&attribute(tag, b"value").unwrap_or(if field.kind == b'c' || field.kind == b'r' { b"on".to_vec() } else { Vec::new() }))
+    };
+    let label = cleaned(&label(doc, node, at, size.end, field.kind));
+    let (form, element) = (style.form, style.element);
+    let (mut x, mut y) = (0, 0);
+    if field.kind != b'h' {
+        push_aside(page, style, side(shape.margin.left, 0), true);
+        x = place(page, style, field.width, if field.height < 24 { 0 } else { field.height.saturating_sub(12) }, 8000);
+        // It stands a little over the text beside it.
+        page.line.grown = page.line.grown.max((20 as usize).saturating_sub(page.line.above));
+        y = page.line.y.saturating_sub(if field.height < 24 { 14 } else { 22 });
+    }
+    page.items.push(Item::Field { field, form, element, x, y, name, value, label });
+    if field.kind != b'o' {
+        return;
+    }
+    let end = size.end.min(doc.len()).min(page.sizes.len());
+    let mut i = at + 1;
+    while i < end {
+        let option = doc.node(i);
+        i += 1;
+        if same(&option.name, b"option") {
+            let after = page.sizes[i - 1].end;
+            let label = squeezed(&inner_text(doc, i, after));
+            i = i.max(after);
+            let value = attribute(&option.attributes, b"value").unwrap_or(label.to_vec());
+            let chosen = attribute(&option.attributes, b"selected").is_some();
+            page.items.push(Item::Choice { chosen, value: cleaned(&value), label: cleaned(&label) });
+        }
+    }
+}
+
+/// The text on a button, or what a field says while it is empty.
+#[total]
+fn label(doc: &Document, node: &Node, at: usize, end: usize, kind: u8) -> Vec<u8> {
+    let tag = node.attributes.as_slice();
+    if kind != b's' && kind != b'b' {
+        return attribute(tag, b"placeholder").or(attribute(tag, b"aria-label")).unwrap_or(Vec::new());
+    }
+    if same(&node.name, b"button") {
+        let text = squeezed(&inner_text(doc, at.saturating_add(1), end));
+        if text.len() > 0 {
+            return text;
+        }
+        return attribute(tag, b"aria-label").or(attribute(tag, b"title")).unwrap_or("Botón".as_bytes().to_vec());
+    }
+    attribute(tag, b"value").or(attribute(tag, b"alt")).unwrap_or(b"Enviar".to_vec())
+}
+
+/// The text of the nodes from `start` to `end`, which are the ones inside `start - 1`.
+#[total]
+fn inner_text(doc: &Document, start: usize, end: usize) -> Vec<u8> {
+    let mut text = Vec::new();
+    for i in start..end.min(doc.len()) {
+        text.extend_from_slice(&doc.node(i).text);
+    }
+    text
+}
+
+/// The bytes with one space for each run of white space, and none around.
+#[total]
+fn squeezed(bytes: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut space = false;
+    for &byte in bytes {
+        if visible(byte) == b' ' {
+            space = out.len() > 0;
+        } else {
+            if space {
+                out.push(b' ');
+            }
+            space = false;
+            out.push(byte);
+        }
+    }
+    out
+}
+
+/// The bytes as `cleaned` leaves them, with U+2028 for each line break but one at the start.
+#[total]
+fn kept_lines(bytes: &[u8]) -> Vec<u8>
+    ensures { all_shown result ≡ true }
+{
+    let mut out = Vec::new();
+    let mut first = true;
+    for &byte in bytes {
+        if byte == b'\n' {
+            if !first {
+                out.push(0xe2);
+                out.push(0x80);
+                out.push(0xa8);
+            }
+        } else if byte != b'\r' {
+            out.push(visible(byte));
+        }
+        first = false;
+    }
+    out
+}
+
+/// The number that an attribute starts with. A percentage is none.
+#[total]
+fn number_of(tag: &[u8], name: &[u8]) -> Option<usize> {
+    let value = attribute(tag, name)?;
+    let mut number: usize = 0;
+    let mut i = 0;
+    while i < value.len() && value[i].is_ascii_digit() {
+        number = number.saturating_mul(10).saturating_add((value[i] - b'0') as usize);
+        i += 1;
+    }
+    if i == 0 || (i < value.len() && value[i] == b'%') {
+        return None;
+    }
+    Some(number.min(1_000_000_000))
+}
+
+// ---- Tables
+
+/// Starts a table: finds its columns and their widths. Each has its longest line if they all fit, and otherwise a part of
+/// what is left after each one's widest word.
+#[total]
+fn table(doc: &Document, page: &mut Page, at: usize, style: Style, shape: Shape) -> Style
+    requires { Good page.old }
+    ensures { Good page.new }
+{
+    let mut columns = Vec::new();
+    let mut ruled = false;
+    let mut drawn = false;
+    let mut spans: Vec<(usize, usize, Size)> = Vec::new();
+    for row in rows(doc, at) {
+        if row >= doc.len() {
+            continue;
+        }
+        new_row(&mut columns);
+        let mut next = 0;
+        for &i in &doc.node(row).children {
+            if i >= doc.len() || i >= page.sizes.len() || !is_cell(&doc.node(i).name) {
+                continue;
+            }
+            let cell = doc.node(i);
+            let head = same(&cell.name, b"th");
+            ruled = ruled || head;
+            drawn = drawn || is_drawn(&page.styles, i);
+            let (first, last) = take(&mut columns, next, &cell.attributes);
+            next = last + 1;
+            let size = page.sizes[i];
+            if first < columns.len() {
+                if first == last {
+                    columns[first].least = columns[first].least.max(size.least);
+                    columns[first].most = columns[first].most.max(size.most);
+                } else {
+                    spans.push((first, last, size));
+                }
+                if !head {
+                    columns[first].digit = columns[first].digit || size.digit;
+                    columns[first].other = columns[first].other || size.other;
+                }
+            }
+        }
+    }
+    let between = if drawn { 0 } else { BETWEEN };
+    for (first, last, size) in spans {
+        widen(&mut columns, first, last, size, between);
+    }
+    let mut most: usize = columns.len().saturating_sub(1).saturating_mul(between);
+    for column in &columns {
+        most = most.saturating_add(column.most.max(column.least));
+    }
+    let natural = (most / 1000).saturating_add(1).saturating_add(around(shape, 0));
+    let mut around = style;
+    if shape.width.is_none() && natural > style.right.saturating_sub(style.indent) {
+        around.right = style.wide.max(style.right);
+    }
+    let inside = open_block(page, shape, around, Some(natural));
+    share(&mut columns, inside, between, shape.width.is_some());
+    close(page, inside);
+    let table = Table { columns, ruled: ruled && !drawn, drawn, ..no_table() };
+    page.tables.push(table);
+    inside
+}
+
+#[total]
+fn no_table() -> Table {
+    Table {
+        columns: Vec::new(),
+        slots: Vec::new(),
+        ruled: false,
+        drawn: false,
+        next: 0,
+        top: 0,
+        bottom: 0,
+        cells: Vec::new(),
+        block: 0,
+        gap: 0,
+        items: b's',
+    }
+}
+
+/// The rows of a table, which may be inside its parts.
+#[total]
+fn rows(doc: &Document, at: usize) -> Vec<usize> {
+    let mut rows = Vec::new();
+    if at >= doc.len() {
+        return rows;
+    }
+    for &i in &doc.node(at).children {
+        if i >= doc.len() {
+            continue;
+        }
+        let part = doc.node(i);
+        match part.name.as_slice() {
+            b"tr" => rows.push(i),
+            b"thead" | b"tbody" | b"tfoot" => {
+                for &k in &part.children {
+                    if k < doc.len() && same(&doc.node(k).name, b"tr") {
+                        rows.push(k);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    rows
+}
+
+/// Counts down the rows that a tall cell still takes.
+#[total]
+fn new_row(columns: &mut Vec<Column>) {
+    for i in 0..columns.len() {
+        if i < columns.len() {
+            columns[i].busy = columns[i].busy.saturating_sub(1);
+        }
+    }
+}
+
+/// Takes the first free columns from `next` on for a cell, and returns the first and the last of them. Past `COLUMNS`
+/// there are none, and the cell goes nowhere of its own.
+#[total]
+fn take(columns: &mut Vec<Column>, next: usize, tag: &[u8]) -> (usize, usize)
+    ensures { (result.0 ≤ result.1) × (result.1 < 1000) }
+{
+    let mut first = next.min(COLUMNS);
+    while first < columns.len() && first < COLUMNS && columns[first].busy > 0 {
+        first += 1;
+    }
+    let span = number_of(tag, b"colspan").unwrap_or(1).max(1).min(COLUMNS);
+    let busy = number_of(tag, b"rowspan").unwrap_or(1).max(1);
+    let last = (first + span - 1).min(COLUMNS);
+    let mut i = first;
+    while i <= last && i < COLUMNS {
+        while columns.len() <= i {
+            columns.push(Column { least: 0, most: 0, left: 0, right: 0, digit: false, other: false, busy: 0 });
+        }
+        columns[i].busy = busy;
+        i += 1;
+    }
+    (first, last)
+}
+
+/// Gives the columns that a cell spans what it needs beyond what they have, in equal parts.
+#[total]
+fn widen(columns: &mut Vec<Column>, first: usize, last: usize, size: Size, between: usize) {
+    let mut least: usize = 0;
+    let mut most: usize = 0;
+    let mut count: usize = 0;
+    for i in first..last.saturating_add(1).min(columns.len()) {
+        if i < columns.len() {
+            least = least.saturating_add(columns[i].least);
+            most = most.saturating_add(columns[i].most);
+            count = count.saturating_add(1);
+        }
+    }
+    if count == 0 {
+        return;
+    }
+    let between = (count - 1).saturating_mul(between);
+    let least = size.least.saturating_sub(least.saturating_add(between)) / count;
+    let most = size.most.saturating_sub(most.saturating_add(between)) / count;
+    for i in first..last.saturating_add(1).min(columns.len()) {
+        if i < columns.len() {
+            columns[i].least = columns[i].least.saturating_add(least);
+            columns[i].most = columns[i].most.saturating_add(most);
+        }
+    }
+}
+
+/// Sets where each column starts and ends. With `fills`, they take all the room.
+#[total]
+fn share(columns: &mut Vec<Column>, style: Style, between: usize, fills: bool) {
+    let mut least: usize = 0;
+    let mut most: usize = 0;
+    for column in &*columns {
+        least = least.saturating_add(column.least);
+        most = most.saturating_add(column.most.max(column.least));
+    }
+    let room = style.right.saturating_sub(style.indent).saturating_mul(1000);
+    let room = room.saturating_sub(columns.len().saturating_sub(1).saturating_mul(between));
+    let mut left = style.indent.saturating_mul(1000);
+    for i in 0..columns.len() {
+        if i < columns.len() {
+            let column = columns[i];
+            let wish = column.most.max(column.least);
+            let mut width = squeeze(column.least, wish, room, least, most);
+            if fills && most < room {
+                width = wish.saturating_add(part(wish, room.saturating_sub(most), most));
+            }
+            columns[i].left = left / 1000;
+            // A pixel more, for what the divisions left out.
+            columns[i].right = (left.saturating_add(width) / 1000).saturating_add(1);
+            columns[i].busy = 0;
+            left = left.saturating_add(width).saturating_add(between);
+        }
+    }
+}
+
+/// The width of one of several things in a room, if together they need `least` and would like `most`.
+#[total]
+fn squeeze(needs: usize, wish: usize, room: usize, least: usize, most: usize) -> usize {
+    if most <= room {
+        wish
+    } else if least > 0 && least >= room {
+        part(needs, room, least)
+    } else {
+        needs.saturating_add(part(wish.saturating_sub(needs), room.saturating_sub(least), most.saturating_sub(least)))
+    }
+}
+
+/// `wish * room / all`, in pixels so that it can't grow too much.
+#[total]
+fn part(wish: usize, room: usize, all: usize) -> usize {
+    if all < 1000 {
+        return 0;
+    }
+    ((wish / 1000).saturating_mul(room / 1000) / (all / 1000)).saturating_mul(1000)
+}
+
+#[total]
+fn row(page: &mut Page, style: Style, shape: Shape) -> Style
+    requires { Good page.old }
+    ensures { Good page.new }
+{
+    let mut style = style;
+    close(page, style);
+    page.line.y = page.line.y.saturating_add(page.gap);
+    page.gap = 0;
+    if let Some(mut table) = page.tables.pop() {
+        new_row(&mut table.columns);
+        table.next = 0;
+        table.top = page.line.y;
+        table.bottom = page.line.y;
+        table.block = 0;
+        table.cells = Vec::new();
+        let columns = table.columns.len();
+        let paint = if shape.back > 0 { shape.back } else { style.rows };
+        if columns > 0 && (paint > 0 || thickness(shape.border.bottom) > 0 || thickness(shape.border.top) > 0) {
+            let behind = style.behind;
+            if shape.back > 0 {
+                style.behind = over(paint, behind);
+            }
+            let x = table.columns[0].left;
+            let width = table.columns[columns - 1].right.saturating_sub(x);
+            add_block(page, Shape { back: paint, ..shape }, style, behind, x, width);
+            table.block = page.blocks.len();
+        }
+        page.tables.push(table);
+    }
+    style.rows = 0;
+    style
+}
+
+/// Puts a cell in its columns, at the top of the row. A cell outside a table is just text.
+#[total]
+fn cell(page: &mut Page, at: usize, tag: &[u8], style: Style, shape: Shape) -> Style
+    requires { Good page.old }
+    ensures { Good page.new }
+{
+    let mut style = style;
+    close(page, style);
+    let Some(mut table) = page.tables.pop() else {
+        return style;
+    };
+    let (first, last) = take(&mut table.columns, table.next, tag);
+    table.next = last + 1;
+    let columns = table.columns.len();
+    let size = if at < page.sizes.len() { page.sizes[at] } else { NOTHING };
+    page.line.y = table.top;
+    page.gap = 0;
+    let (items, blocks) = (page.items.len(), page.blocks.len());
+    if columns > 0 {
+        let column = table.columns[first.min(columns - 1)];
+        style.indent = column.left;
+        style.right = table.columns[last.min(columns - 1)].right.max(column.left.saturating_add(1));
+        style.wide = style.right;
+        if table.drawn {
+            let width = style.right.saturating_sub(style.indent);
+            // Two cells' borders fall on each other.
+            style = inside(page, shape, style, width);
+            style.wide = style.right;
+        } else {
+            page.line.y = page.line.y.saturating_add(if table.ruled { 7 } else { 5 });
+            // Numbers end where their column does.
+            if first == last && column.digit && !column.other && style.look.align == LEFT {
+                style.indent = column.left.max(column.right.saturating_sub(size.most / 1000 + 1));
+            }
+        }
+    }
+    page.close = true;
+    table.cells.push(Cell { block: style.block, items: (items, items), blocks: (blocks, blocks), bottom: 0 });
+    page.tables.push(table);
+    style
+}
+
+/// Ends what is in a cell or a slot. `below` is the space that a drawn cell has under it.
+#[total]
+fn end_cell(page: &mut Page, style: Style, below: usize)
+    requires { Good page.old }
+    ensures { Good page.new }
+{
+    close(page, style);
+    page.line.y = page.line.y.saturating_add(page.gap);
+    page.gap = 0;
+    if let Some(mut table) = page.tables.pop() {
+        let below = if table.slots.len() > 0 || table.drawn { below } else if table.ruled { 9 } else { 5 };
+        let bottom = page.line.y.saturating_add(below);
+        table.bottom = table.bottom.max(bottom);
+        let last = table.cells.len();
+        if last > 0 {
+            let cell = table.cells[last - 1];
+            table.cells[last - 1] = Cell {
+                block: if style.block > 0 { style.block } else { cell.block },
+                items: (cell.items.0, page.items.len()),
+                blocks: (cell.blocks.0, page.blocks.len()),
+                bottom,
+            };
+        }
+        page.tables.push(table);
+    }
+}
+
+/// Ends a row of cells or slots, whose blocks get its height.
+#[total]
+fn end_row(page: &mut Page, style: Style)
+    requires { Good page.old }
+    ensures { Good page.new }
+{
+    close(page, style);
+    page.gap = 0;
+    if let Some(table) = page.tables.pop() {
+        page.line.y = table.bottom;
+        let columns = table.columns.len();
+        if table.ruled && columns > 0 && table.next > 0 {
+            let x = table.columns[0].left;
+            let width = table.columns[columns - 1].right.saturating_sub(x);
+            page.items.push(Item::Rule { x, y: page.line.y, width, strong: style.look.head });
+        }
+        let is_table = table.slots.len() == 0;
+        if table.block > 0 && table.block <= page.blocks.len() {
+            page.blocks[table.block - 1].height = table.bottom.saturating_sub(table.top);
+        }
+        for &cell in &table.cells {
+            let free = table.bottom.saturating_sub(cell.bottom);
+            if (is_table || table.items == b'f') && cell.block > 0 && cell.block <= page.blocks.len() {
+                let block = page.blocks[cell.block - 1];
+                // The borders of two cells fall on each other.
+                let more = if is_table && block.border[3].0 > 0 { 1 } else { 0 };
+                let height = if is_table { table.bottom.saturating_sub(block.y) } else { block.height.saturating_add(free) };
+                page.blocks[cell.block - 1].height = height.saturating_add(more);
+                page.blocks[cell.block - 1].width = block.width.saturating_add(more);
+            }
+            let down = match table.items {
+                b'c' => free / 2,
+                b'e' => free,
+                _ => 0,
+            };
+            if down > 0 && !is_table {
+                page.moves.push(Move { items: cell.items, blocks: cell.blocks, right: 0, down });
+            }
+        }
+        page.tables.push(table);
+    }
+}
+
+// ---- Rows and grids
+
+/// What an element of a `flex` or a `grid` needs, in thousandths.
+#[derive(Clone, Copy)]
+struct Lane {
+    least: usize,
+    most: usize,
+    /// Whether the page chose the width.
+    fixed: bool,
+    grow: usize,
+    span: usize,
+    /// Whether the space that is left goes before it, or after it.
+    before: bool,
+    after: bool,
+}
+
+/// Gives a place to each thing right inside a `flex` or a `grid`, in the same order in which `slot` asks for them.
+#[total]
+fn lanes(doc: &Document, page: &Page, node: &Node, style: Style, shape: Shape) -> Table {
+    let room = style.right.saturating_sub(style.indent);
+    let mut lanes = Vec::new();
+    for &child in &node.children {
+        if child >= doc.len() || child >= page.sizes.len() {
+            continue;
+        }
+        let inner = doc.node(child);
+        let look = look_at(&page.styles.looks, child);
+        let is_text = inner.name.len() == 0;
+        if (is_text && (is_empty(&inner.text) || look.title)) || (!is_text && look.hidden) {
+            continue;
+        }
+        let size = page.sizes[child];
+        let own = shape_at(&page.styles, child, &inner.name);
+        let mut most = size.most.saturating_add(1000);
+        let mut fixed = false;
+        if let Some(width) = own.width {
+            if !is_text && (width.part > 0 || width.px == 0) {
+                most = pixels(width, room).saturating_mul(1000).max(size.least);
+                fixed = width.part > 0;
+            } else if !is_text {
+                most = size.most;
+                fixed = true;
+            }
+        }
+        if let Some(limit) = own.most {
+            if !is_text && limit.part > 0 {
+                let limit = pixels(limit, room).saturating_mul(1000);
+                most = if shape.inner == Inner::Stack { limit } else { most.min(limit) };
+                fixed = true;
+            }
+        }
+        lanes.push(Lane {
+            least: size.least.min(most),
+            most,
+            fixed,
+            grow: if is_text { 0 } else { own.grow },
+            span: own.span,
+            before: !is_text && own.margin.left.is_none(),
+            after: !is_text && own.margin.right.is_none(),
+        });
+    }
+    let across = pixels(shape.across, room).saturating_mul(1000);
+    let left = style.indent.saturating_mul(1000);
+    let room = room.saturating_mul(1000);
+    let mut slots = Vec::new();
+    match shape.inner {
+        Inner::Grid => {
+            let tracks: &[Track] = if shape.tracks > 0 && shape.tracks <= page.styles.tracks.len() { &page.styles.tracks[shape.tracks - 1] } else { &[] };
+            grid(&lanes, tracks, left, room, across, &mut slots);
+        }
+        Inner::Stack => {
+            for &lane in &lanes {
+                let width = if shape.items == b'f' && !lane.fixed { room } else { lane.most.min(room) };
+                let before = match shape.items {
+                    b'c' => room.saturating_sub(width) / 2,
+                    b'e' => room.saturating_sub(width),
+                    _ => 0,
+                };
+                push_slot(&mut slots, left.saturating_add(before), width, true);
+            }
+        }
+        _ => {
+            let mut least: usize = 0;
+            for &lane in &lanes {
+                least = least.saturating_add(lane.least).saturating_add(across);
+            }
+            // What can't fit in one row goes in several, even if the page didn't think of it.
+            let wraps = shape.wraps || least > room.saturating_add(across);
+            let mut first = 0;
+            let mut taken: usize = 0;
+            for i in 0..lanes.len() {
+                if i < lanes.len() {
+                    let needs = lanes[i].most.min(room);
+                    if wraps && i > first && taken.saturating_add(needs) > room.saturating_add(500) {
+                        flex(&lanes, first, i, left, room, across, shape.justify, &mut slots);
+                        first = i;
+                        taken = 0;
+                    }
+                    taken = taken.saturating_add(needs).saturating_add(across);
+                }
+            }
+            flex(&lanes, first, lanes.len(), left, room, across, shape.justify, &mut slots);
+        }
+    }
+    Table {
+        slots,
+        top: page.line.y,
+        bottom: page.line.y,
+        gap: pixels(shape.down, 0),
+        items: if shape.inner == Inner::Stack { b's' } else { shape.items },
+        ..no_table()
+    }
+}
+
+/// Adds a place, given in thousandths.
+#[total]
+fn push_slot(slots: &mut Vec<Slot>, left: usize, width: usize, first: bool) {
+    let right = left.saturating_add(width) / 1000;
+    slots.push(Slot { left: left / 1000, right: right.max((left / 1000).saturating_add(1)), first });
+}
+
+/// Shares a row among the lanes from `first` to `last`.
+#[total]
+fn flex(lanes: &[Lane], first: usize, last: usize, left: usize, room: usize, across: usize, justify: u8, slots: &mut Vec<Slot>) {
+    let mut least: usize = 0;
+    let mut most: usize = 0;
+    let mut grow: usize = 0;
+    let mut autos: usize = 0;
+    let count = last.saturating_sub(first);
+    for i in first..last {
+        if i < lanes.len() {
+            let lane = lanes[i];
+            least = least.saturating_add(lane.least);
+            most = most.saturating_add(lane.most);
+            grow = grow.saturating_add(lane.grow);
+            autos = autos.saturating_add(if lane.before { 1 } else { 0 }).saturating_add(if lane.after { 1 } else { 0 });
+        }
+    }
+    let room = room.saturating_sub(count.saturating_sub(1).saturating_mul(across));
+    let free = room.saturating_sub(most);
+    let mut x = left;
+    let mut between = across;
+    if grow == 0 && autos == 0 && count > 0 {
+        match justify {
+            b'c' => x = x.saturating_add(free / 2),
+            b'e' => x = x.saturating_add(free),
+            b'b' if count > 1 => between = between.saturating_add(free / (count - 1)),
+            b'a' => {
+                between = between.saturating_add(free / count);
+                x = x.saturating_add(free / count / 2);
+            }
+            _ => {}
+        }
+    }
+    for i in first..last {
+        if i < lanes.len() {
+            let lane = lanes[i];
+            let mut width = squeeze(lane.least, lane.most, room, least, most);
+            if grow > 0 {
+                width = width.saturating_add(free.saturating_mul(lane.grow) / grow);
+            }
+            if lane.before && grow == 0 && autos > 0 {
+                x = x.saturating_add(free / autos);
+            }
+            push_slot(slots, x, width, i == first);
+            x = x.saturating_add(width).saturating_add(between);
+            if lane.after && grow == 0 && autos > 0 {
+                x = x.saturating_add(free / autos);
+            }
+        }
+    }
+}
+
+/// Places the lanes in the columns of a grid, one after the other.
+#[total]
+fn grid(lanes: &[Lane], tracks: &[Track], left: usize, room: usize, across: usize, slots: &mut Vec<Slot>) {
+    // The widths of the columns, and how much of what is left each one gets.
+    let mut columns: Vec<(usize, usize)> = Vec::new();
+    for &track in tracks {
+        let length = pixels(track.length, room / 1000).saturating_mul(1000);
+        if track.fits {
+            let each = length.max(40_000);
+            let count = room.saturating_add(across) / each.saturating_add(across).max(1);
+            for _ in 0..count.max(1).min(lanes.len().max(1)) {
+                columns.push((each.min(room), 1000));
+            }
+        } else {
+            columns.push((length.min(room), track.share));
+        }
+    }
+    if columns.len() == 0 {
+        columns.push((0, 1000));
+    }
+    let count = columns.len();
+    // A column with no width of its own has that of what is in it.
+    for i in 0..lanes.len() {
+        let k = i % count;
+        if i < lanes.len() && k < tracks.len() && k < columns.len() && tracks[k].auto {
+            columns[k].0 = columns[k].0.max(lanes[i].most).min(room / 2);
+        }
+    }
+    let mut taken = (count - 1).saturating_mul(across);
+    let mut shares: usize = 0;
+    for &(width, share) in &columns {
+        taken = taken.saturating_add(if share > 0 { 0 } else { width });
+        shares = shares.saturating_add(share);
+    }
+    let free = room.saturating_sub(taken);
+    let mut places = Vec::new();
+    let mut x = left;
+    for &(width, share) in &columns {
+        let width = if share > 0 { free.saturating_mul(share) / shares.max(1) } else { width };
+        places.push((x, width));
+        x = x.saturating_add(width).saturating_add(across);
+    }
+    let mut next: usize = 0;
+    for &lane in lanes {
+        let span = lane.span.min(count).max(1);
+        if next.saturating_add(span) > count {
+            next = 0;
+        }
+        let last = next.saturating_add(span).saturating_sub(1);
+        if next < places.len() && last < places.len() {
+            let from = places[next].0;
+            let to = places[last].0.saturating_add(places[last].1);
+            push_slot(slots, from, to.saturating_sub(from), next == 0);
+        }
+        next = last.saturating_add(1);
+    }
+}
+
+/// Gives a row with nothing below it the height of its element, so that what is in it goes in the middle of that.
+#[total]
+fn stand(page: &mut Page, shape: Shape, style: Style)
+    requires { Good page.old }
+    ensures { Good page.new }
+{
+    if shape.inner != Inner::Row || shape.wraps || style.block == 0 || style.block > page.blocks.len() {
+        return;
+    }
+    let edges = pixels(shape.padding.bottom, 0).saturating_add(thickness(shape.border.bottom));
+    let above = pixels(shape.padding.top, 0).saturating_add(thickness(shape.border.top));
+    let end = page.blocks[style.block - 1].y.saturating_add(shape.height);
+    let end = if shape.whole { end.saturating_sub(edges) } else { end.saturating_add(above) };
+    if let Some(mut table) = page.tables.pop() {
+        table.bottom = table.bottom.max(end);
+        page.tables.push(table);
+    }
+}
+
+/// Starts the next slot.
+#[total]
+fn slot(page: &mut Page, style: Style) -> Style
+    requires { Good page.old }
+    ensures { Good page.new }
+{
+    let mut style = style;
+    style.lanes = false;
+    close(page, style);
+    let next = match page.tables.last() {
+        Some(table) if table.next < table.slots.len() => table.slots[table.next],
+        _ => return style,
+    };
+    if next.first {
+        end_row(page, style);
+    }
+    if let Some(mut table) = page.tables.pop() {
+        if next.first {
+            table.top = table.bottom.saturating_add(if table.next > 0 { table.gap } else { 0 });
+            table.bottom = table.top;
+            table.cells = Vec::new();
+        }
+        table.next = table.next.saturating_add(1);
+        page.line.y = table.top;
+        let (items, blocks) = (page.items.len(), page.blocks.len());
+        table.cells.push(Cell { block: 0, items: (items, items), blocks: (blocks, blocks), bottom: 0 });
+        page.tables.push(table);
+    }
+    page.gap = 0;
+    page.close = true;
+    style.block = 0;
+    style.slotted = true;
+    style.indent = next.left;
+    style.right = next.right;
+    style.wide = next.right;
+    style
+}
+
+// ---- Lines
+
+/// Ends the line, unless it only has a list's mark, and leaves at least `gap` above the next one. With `strict`, also after
+/// a heading.
+#[total]
+fn block(page: &mut Page, style: Style, gap: usize, strict: bool)
+    requires { Good page.old }
+    ensures { Good page.new }
+{
+    if page.line.open && !page.line.used {
+        return;
+    }
+    close(page, style);
+    if strict || !page.close {
+        page.gap = page.gap.max(gap);
+    }
+}
+
+/// Ends the line, and moves it to where the text's alignment asks.
+#[total]
+fn close(page: &mut Page, style: Style)
+    requires { Good page.old }
+    ensures { Good page.new }
+{
+    flush(page, style);
+    let line = page.line;
+    if line.open {
+        let end = line.x.saturating_sub(line.tail);
+        let free = style.right.saturating_mul(1000).saturating_sub(end) / 1000;
+        let right = match style.look.align {
+            CENTER | MIDDLE if line.used => free / 2,
+            RIGHT if line.used => free,
+            _ => 0,
+        };
+        if right > 0 || line.grown > 0 {
+            let items = (line.items, page.items.len());
+            let blocks = (line.blocks, page.blocks.len());
+            page.moves.push(Move { items, blocks, right, down: line.grown });
+        }
+        page.line.y = line.y.saturating_add(line.under).max(line.bottom).saturating_add(line.grown);
+    }
+    page.line.bottom = 0;
+    page.line.open = false;
+    page.line.space = false;
+}
+
+/// The part of a line that is over its baseline.
+#[total]
+fn over_baseline(look: Look) -> usize {
+    look.line.saturating_mul(500).saturating_add(look.size.saturating_mul(350)).saturating_add(500) / 1000
+}
+
+/// Starts a line, if there is none, and makes the one that there is tall enough for this look.
+#[total]
+fn open(page: &mut Page, style: Style)
+    requires { Good page.old }
+    ensures { Good page.new }
+{
+    let above = over_baseline(style.look);
+    let under = style.look.line.saturating_sub(above);
+    if page.line.open {
+        // A difference of a pixel or two, as that of code, isn't worth an uneven line.
+        if above > page.line.above.saturating_add(page.line.grown).saturating_add(2) {
+            page.line.grown = above - page.line.above;
+        }
+        if under > page.line.under.saturating_add(2) {
+            page.line.under = under;
+        }
+        return;
+    }
+    page.line = Line {
+        x: style.indent.saturating_mul(1000),
+        y: page.line.y.saturating_add(page.gap).saturating_add(above),
+        above,
+        under,
+        items: page.items.len(),
+        blocks: page.blocks.len(),
+        open: true,
+        ..NO_LINE
+    };
+    page.gap = 0;
+    page.close = false;
+}
+
+#[total]
+fn new_line(page: &mut Page, style: Style)
+    requires { Good page.old }
+    ensures { Good page.new }
+{
+    close(page, style);
+    open(page, style);
+}
+
+/// Moves the text since the last change of style or line to the items.
+#[total]
+fn flush(page: &mut Page, style: Style)
+    requires { Good page.old }
+    ensures { Good page.new }
+{
+    if page.run.len() == 0 {
+        return;
+    }
+    let bytes = mem::replace(&mut page.run, Vec::new());
+    let look = style.look;
+    let x = page.run_x / 1000;
+    if style.marked > 0 {
+        let above = look.size.saturating_add(1);
+        page.blocks.push(Block {
+            x: x.saturating_sub(3),
+            y: page.line.y.saturating_sub(above),
+            width: (page.line.x.saturating_sub(page.run_x) / 1000).saturating_add(6),
+            height: above.saturating_add(look.size / 3).saturating_add(1),
+            back: style.marked,
+            radius: 3,
+            border: [(0, 0); 4],
+        });
+    }
+    page.items.push(Item::Text {
+        font: font(look),
+        size: look.size,
+        look,
+        color: legible(look.color, style.behind),
+        dark: is_dark(style.behind),
+        link: style.link,
+        element: style.element,
+        x,
+        y: page.line.y,
+        bytes,
+    });
+}
+
+/// The color of a text, or TutuFind's ink if it can't be told from what is behind, as when a page counts on an image.
+#[total]
+fn legible(color: usize, behind: usize) -> usize {
+    if color < 2 {
+        return color;
+    }
+    let seen = over(color, behind);
+    let (a, b) = (light(seen), light(behind));
+    if a.max(b).saturating_sub(a.min(b)) < 24 { 1 } else { tint(color, behind) }
+}
+
+/// Writes the number of a list's element, which ends 8 pixels before its text.
+#[total]
+fn mark(page: &mut Page, style: Style, number: usize)
+    requires { Good page.old }
+    ensures { Good page.new }
+{
+    let mut bytes = Vec::new();
+    let mut scale: usize = 1;
+    while scale <= number / 10 {
+        scale *= 10;
+    }
+    let mut rest = number;
+    while scale > 0 {
+        bytes.push(b'0' + ((rest / scale) % 10) as u8);
+        rest %= scale;
+        scale /= 10;
+    }
+    bytes.push(b'.');
+    let look = Look { font: MONO, size: 15, gray: true, ..PLAIN };
+    let width = measure(page.widths, look, &bytes) / 1000;
+    let x = style.indent.saturating_sub(8).saturating_sub(width);
+    let dark = is_dark(style.behind);
+    page.items.push(Item::Text { font: MONO, size: 15, look, color: 0, dark, link: 0, element: 0, x, y: page.line.y, bytes });
+}
+
+#[total]
+fn add_text(page: &mut Page, style: Style, bytes: &[u8])
+    requires { Good page.old }
+    ensures { Good page.new }
+{
+    if style.look.title {
+        page.items.push(Item::Title { bytes: cleaned(bytes) });
+        return;
+    }
+    if style.look.raw {
+        add_raw(page, style, bytes);
+        return;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        let end = word_end(bytes, i);
+        if end == i {
+            page.line.space = true;
+            i += 1;
+        } else {
+            add_word(page, style, &bytes[i..end]);
+            i = end;
+        }
+    }
+    flush(page, style);
+}
+
+/// Text whose spaces and line breaks are kept.
+#[total]
+fn add_raw(page: &mut Page, style: Style, bytes: &[u8])
+    requires { Good page.old }
+    ensures { Good page.new }
+{
+    let mut i = 0;
+    while i < bytes.len() {
+        let end = word_end(bytes, i);
+        if end > i {
+            open(page, style);
+            put(page, style, &bytes[i..end]);
+            i = end;
+        } else {
+            if bytes[i] == b'\n' {
+                if page.line.open || !page.fresh {
+                    new_line_after(page, style);
+                }
+                page.fresh = false;
+            } else {
+                open(page, style);
+                put(page, style, if bytes[i] == b'\t' { b"    " } else { b" " });
+            }
+            i += 1;
+        }
+    }
+    flush(page, style);
+}
+
+/// A line break in kept text: the next line starts with whatever comes next, so a last break adds no line.
+#[total]
+fn new_line_after(page: &mut Page, style: Style)
+    requires { Good page.old }
+    ensures { Good page.new }
+{
+    if page.line.open {
+        close(page, style);
+    } else {
+        page.gap = page.gap.saturating_add(style.look.line);
+    }
+}
+
+/// Puts a word on the line, or on a new one if it doesn't fit. What follows a link with no space between, such as a
+/// comma, stays with it.
+#[total]
+fn add_word(page: &mut Page, style: Style, word: &[u8])
+    requires { Good page.old }
+    ensures { Good page.new }
+{
+    open(page, style);
+    let spaced = page.line.space && page.line.used;
+    let space = if spaced { measure(page.widths, style.look, b" ") } else { 0 };
+    let width = measure(page.widths, style.look, word).saturating_add(space);
+    let clings = !spaced && page.line.used && word.len() <= 3;
+    if page.line.used && !clings && !style.look.unbroken && page.line.x.saturating_add(width) > style.right.saturating_mul(1000).saturating_add(SLACK) {
+        new_line(page, style);
+    } else if spaced {
+        if page.run.len() > 0 {
+            page.run.push(b' ');
+        }
+        page.line.x = page.line.x.saturating_add(space);
+    }
+    page.line.space = false;
+    put(page, style, word);
+}
+
+/// Adds characters to the line, and goes to a new one where they reach the column's end.
+#[total]
+fn put(page: &mut Page, style: Style, bytes: &[u8])
+    requires { Good page.old }
+    ensures { Good page.new }
+{
+    let mut i = 0;
+    while i < bytes.len() {
+        let (_, next) = character(bytes, i);
+        let width = measure(page.widths, style.look, &bytes[i..next]);
+        // Up to three characters may cling past the end.
+        if bytes.len() > 3 && page.line.used && !style.look.unbroken && page.line.x.saturating_add(width) > style.right.saturating_mul(1000).saturating_add(SLACK) {
+            new_line(page, style);
+        }
+        if page.run.len() == 0 {
+            page.run_x = page.line.x;
+        }
+        append(&mut page.run, &bytes[i..next], style.look.upper);
+        page.line.x = page.line.x.saturating_add(width);
+        page.line.tail = 0;
+        page.line.used = true;
+        page.fresh = false;
+        i = next;
+    }
+}
+
+/// Control bytes, which only `word_end` keeps out of a word, become spaces, so no text can end the line that holds it
+/// on the way to the window.
+#[total]
+fn append(run: &mut Vec<u8>, bytes: &[u8], upper: bool)
+    requires { all_shown run.old ≡ true }
+    ensures { all_shown run.new ≡ true }
+{
+    let mut last = 0;
+    for &byte in bytes {
+        run.push(if upper { raised(byte, last) } else { visible(byte) });
+        last = byte;
+    }
+}
+
+/// A byte that comes after `last`, in uppercase if they are a letter of Latin-1.
+#[total]
+fn raised(byte: u8, last: u8) -> u8
+    ensures { shown result ≡ true }
+{
+    if byte.is_ascii_lowercase() || (last == 0xc3 && byte >= 0xa0 && byte < 0xbf && byte != 0xb7) {
+        byte - 32
+    } else {
+        visible(byte)
+    }
+}
+
+/// The width of the characters, in thousandths of a pixel.
+#[total]
+fn measure(widths: &[u8], look: Look, bytes: &[u8]) -> usize {
+    let mut width: usize = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let (code, next) = character(bytes, i);
+        width = width.saturating_add(advance(widths, font(look), code).saturating_mul(look.size));
+        i = next;
+    }
+    width
+}
+
+/// A character's width in thousandths of the font's size. Outside the table it is the whole size.
+#[total]
+fn advance(widths: &[u8], font: usize, code: usize) -> usize {
+    if code >= GLYPHS || font > BOLD {
+        return 1000;
+    }
+    let at = (font * GLYPHS + code) * 2;
+    if at + 1 >= widths.len() {
+        return 1000;
+    }
+    widths[at] as usize + widths[at + 1] as usize * 256
+}
+
+/// Reads the character at `at`, and returns its number and the index after it.
+#[total]
+fn character(bytes: &[u8], at: usize) -> (usize, usize)
+    requires { at < length bytes.now }
+    ensures { at < result.1 × result.1 ≤ length bytes.now }
+{
+    let first = bytes[at] as usize;
+    let mut code = if first < 0x80 {
+        first
+    } else if first < 0xe0 {
+        first % 32
+    } else if first < 0xf0 {
+        first % 16
+    } else {
+        first % 8
+    };
+    let mut i = at + 1;
+    while i < bytes.len() && i < at + 4 && bytes[i] >= 0x80 && bytes[i] < 0xc0 {
+        code = code.saturating_mul(64).saturating_add((bytes[i] as usize) % 64);
+        i += 1;
+    }
+    (code, i)
+}
+
+/// Returns the index of the first space or control byte from `start` on, or the end.
+#[total]
+fn word_end(bytes: &[u8], start: usize) -> usize
+    requires { start ≤ length bytes.now }
+    ensures { start ≤ result × result ≤ length bytes.now }
+{
+    let mut i = start;
+    while i < bytes.len() && bytes[i] > b' ' && bytes[i] != 127 {
+        i += 1;
+    }
+    i
+}
+
+/// The bytes with spaces for the control ones.
+#[total]
+fn cleaned(bytes: &[u8]) -> Vec<u8>
+    ensures { all_shown result ≡ true }
+{
+    let mut out = Vec::new();
+    for &byte in bytes {
+        out.push(visible(byte));
+    }
+    out
+}
+
+#[total]
+fn visible(byte: u8) -> u8
+    ensures { shown result ≡ true }
+{
+    if byte < b' ' || byte == 127 { b' ' } else { byte }
+}

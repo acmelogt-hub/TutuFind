@@ -1,0 +1,300 @@
+//! `texto ARCHIVO.html` prints the text that a browser would show for the page.
+//!
+//! The others go around curl, since Rattle can't start a program. `texto --direccion URL` prints curl's configuration,
+//! and `texto --buscar BUSCADOR PALABRAS` does for a search. `texto --pagina` reads what curl printed, for
+//! `bin/tutufind`, and `texto --ventana MEDIDAS` does for the window, whose fonts' widths, images' sizes and the page's
+//! style sheets come first. Also for the window, `texto --decodificar` prints the page in UTF-8, for its scripts, and `--enlace` and
+//! `--formulario` print the request for what a page asks, which they read from the standard input so that no other
+//! program sees it.
+
+#![targets("x86_64-linux")]
+
+mod address;
+mod answer;
+mod chars;
+mod css;
+mod layout;
+mod style;
+mod text;
+mod tokens;
+mod tree;
+mod value;
+
+
+use std::env;
+use std::fs;
+use std::io::{self, Read};
+
+use css::View;
+use layout::{Block, Item};
+
+/// More than curl's own limit in `bin/tutufind`, for a curl that doesn't keep it.
+const LIMIT: usize = 11_000_000;
+
+#[unconfined]
+fn main() -> u8 {
+    let mut arguments = env::args();
+    let _program = arguments.next_bytes();
+    let first = arguments.next_bytes();
+    let second = arguments.next_bytes();
+    let third = arguments.next_bytes();
+    match (first, second, third) {
+        (Some(b"--direccion"), Some(typed), None) => request(address::parse(typed)),
+        (Some(b"--buscar"), Some(engine), Some(words)) => request(address::search(engine, words)),
+        (Some(b"--ventana"), Some(sizes), None) => window(view(sizes)),
+        (Some(b"--decodificar"), None, None) => decoded(),
+        (Some(b"--enlace"), None, None) => link(),
+        (Some(b"--formulario"), None, None) => form(),
+        (Some(b"--pagina"), None, None) => downloaded(),
+        (Some(path), None, None) => file(path),
+        _ => fail(2, "uso: texto ARCHIVO.html"),
+    }
+}
+
+#[unconfined]
+fn request(url: Option<Vec<u8>>) -> u8 {
+    let Some(url) = url else {
+        return fail(2, "la dirección no es válida: va como ejemplo.com o https://ejemplo.com/pagina");
+    };
+    let mut line = b"url = \"".to_vec();
+    line.extend_from_slice(&url);
+    line.extend_from_slice(b"\"\n");
+    write(&line)
+}
+
+#[unconfined]
+fn downloaded() -> u8 {
+    let mut output = Vec::new();
+    if io::stdin().take(LIMIT as u64 + 1).read_to_end(&mut output).is_err() {
+        return fail(1, "no se pudo leer la descarga");
+    }
+    if output.len() > LIMIT {
+        return fail(1, "la página es demasiado grande");
+    }
+    let Some(answer) = answer::read(&output) else {
+        return fail(1, "no hubo descarga: ¿está instalado curl?");
+    };
+    if let Some(problem) = answer::problem(&answer) {
+        return fail(1, problem);
+    }
+    let shown = if answer.is_text { show(&output[..answer.size]) } else { 0 };
+    if answer.status >= 400 {
+        eprintln!("tutufind: el sitio respondió con el error {}", answer.status);
+        return 1;
+    }
+    shown
+}
+
+#[unconfined]
+fn input() -> Vec<u8> {
+    let mut input = Vec::new();
+    match io::stdin().take(LIMIT as u64).read_to_end(&mut input) {
+        Ok(_) => input,
+        Err(_) => Vec::new(),
+    }
+}
+
+#[unconfined]
+fn decoded() -> u8 {
+    let output = input();
+    match answer::read(&output) {
+        Some(answer) if answer.is_text => write(chars::decode(&output[..answer.size]).as_bytes()),
+        _ => 1,
+    }
+}
+
+/// The input is the page's URL, a line break and what a script asked for.
+#[unconfined]
+fn link() -> u8 {
+    let asked = input();
+    let end = address::find(&asked, 0, b"\n");
+    if end == asked.len() {
+        return 1;
+    }
+    request(address::resolve(&asked[..end], &asked[end + 1..]))
+}
+
+/// The input is `P` for a post or `G`, the form's URL and its fields, each with a 0 after it. After the URL, a post has
+/// a line with the body's type, and the body.
+#[unconfined]
+fn form() -> u8 {
+    let asked = input();
+    if asked.len() == 0 {
+        return 1;
+    }
+    let end = address::find(&asked, 1, &[0]);
+    if end == asked.len() {
+        return 1;
+    }
+    let post = asked[0] == b'P';
+    let Some((url, body)) = address::fill(&asked[1..end], &asked[end + 1..], post) else {
+        return request(None);
+    };
+    let status = request(Some(url));
+    if status != 0 || !post {
+        return status;
+    }
+    let mut lines = b"application/x-www-form-urlencoded\n".to_vec();
+    lines.extend_from_slice(&body);
+    write(&lines)
+}
+
+/// The window's sizes: `COLUMNA ANCHO ALTO MARCAS`, where the marks add 1 if the page's own style is used and 2 if the
+/// window is dark.
+#[total]
+fn view(sizes: &[u8]) -> View {
+    let mut numbers = [0usize; 4];
+    let mut i: usize = 0;
+    for &byte in sizes {
+        if byte == b' ' {
+            i = i.saturating_add(1);
+        } else if i < 4 {
+            numbers[i] = numbers[i].saturating_mul(10).saturating_add((byte % 16) as usize).min(100_000);
+        }
+    }
+    View { column: numbers[0], width: numbers[1], height: numbers[2], styled: numbers[3] % 2 == 1, dark: numbers[3] >= 2 }
+}
+
+/// Prints one line for each thing to draw. No text of the page can start a line of its own, as `layout` leaves no control
+/// bytes in it.
+#[unconfined]
+fn window(view: View) -> u8 {
+    let fonts = layout::GLYPHS * 8;
+    let table = fonts + layout::IMAGES * 4;
+    // The length of each sheet, four bytes with the low one first, and then the sheets.
+    let sizes = table + style::SHEETS * 4;
+    let mut input = Vec::new();
+    if io::stdin().take((sizes + 2 * LIMIT) as u64 + 1).read_to_end(&mut input).is_err() || input.len() < sizes {
+        return fail(1, "la ventana no mandó los anchos de las letras");
+    }
+    let mut start = sizes;
+    let mut sheets = Vec::new();
+    for i in 0..style::SHEETS {
+        let at = table + i * 4;
+        let size = input[at] as usize + input[at + 1] as usize * 256 + input[at + 2] as usize * 65536;
+        let end = start.saturating_add(size);
+        sheets.push(chars::decode(value::cut(&input, start, end)).as_bytes().to_vec());
+        start = end;
+    }
+    let output = value::cut(&input, start, input.len());
+    let mut lines = Vec::new();
+    let answer = answer::read(output);
+    let problem = match &answer {
+        None => Some("no hubo descarga: ¿está instalado curl?"),
+        Some(_) if output.len() > LIMIT => Some("la página es demasiado grande"),
+        Some(answer) => answer::problem(answer),
+    };
+    if let Some(answer) = &answer {
+        lines.extend_from_slice(format!("s {} {}\n", answer.code, answer.status).as_bytes());
+        if let Some(url) = address::parse(&output[answer.size + 1..answer.url_end]) {
+            add_line(&mut lines, "u ", &url);
+        }
+    }
+    if let Some(problem) = problem {
+        add_line(&mut lines, "e ", problem.as_bytes());
+        return write(&lines);
+    }
+    if let Some(answer) = answer {
+        let html = if answer.is_text { &output[..answer.size] } else { b"" };
+        let doc = tree::build(&tokens::tokenize(chars::decode(html).as_bytes()));
+        let url = &output[answer.size + 1..answer.url_end];
+        let drawing = layout::lay_out(&doc, &input[..fonts], &input[fonts..table], view, &sheets, url);
+        add_line(&mut lines, &format!("z {} {}", drawing.canvas, drawing.sized as u8), b"");
+        for block in &drawing.blocks {
+            add_block(&mut lines, block);
+        }
+        for (item, moved) in drawing.items.iter().zip(&drawing.moves) {
+            add_item(&mut lines, item, *moved);
+        }
+    }
+    write(&lines)
+}
+
+#[unconfined]
+fn add_block(lines: &mut Vec<u8>, block: &Block) {
+    let [top, right, bottom, left] = block.border;
+    if block.width == 0 || block.height == 0 || block.back.max(top.0).max(right.0).max(bottom.0).max(left.0) == 0 {
+        return;
+    }
+    let (x, y, width, height, back, radius) = (block.x, block.y, block.width, block.height, block.back, block.radius);
+    let mut line = format!("b {x} {y} {width} {height} {back} {radius}");
+    for (width, color) in [top, right, bottom, left] {
+        line.push_str(&format!(" {width} {color}"));
+    }
+    add_line(lines, &line, b"");
+}
+
+/// `moved` is how far the item goes from its place.
+#[unconfined]
+fn add_item(lines: &mut Vec<u8>, item: &Item, moved: (usize, usize)) {
+    match item {
+        Item::Title { bytes } => add_line(lines, "n ", bytes),
+        Item::Sheet { url } => add_line(lines, "h ", url),
+        Item::Link { url } => add_line(lines, "l ", url),
+        Item::Text { font, size, look, color, dark, link, element, x, y, bytes } => {
+            let style = look.gray as u8 + look.bold as u8 * 2 + look.italic as u8 * 4 + *dark as u8 * 8 + look.bare as u8 * 16
+                + look.under as u8 * 32 + look.struck as u8 * 64;
+            let (x, y) = (x.wrapping_add(moved.0), layout::height(*y, moved.1));
+            add_line(lines, &format!("t {font} {size} {style} {color} {link} {element} {x} {y} "), bytes);
+        }
+        Item::Bullet { x, y, dark } => add_line(lines, &format!("g {} {} {}", x.wrapping_add(moved.0), layout::height(*y, moved.1), *dark as u8), b""),
+        Item::Rule { x, y, width, strong } => add_line(lines, &format!("r {} {} {width} {}", x.wrapping_add(moved.0), layout::height(*y, moved.1), *strong as u8), b""),
+        Item::Image { order, link, element, x, y, width, height, url } => {
+            add_line(lines, &format!("i {order} {link} {element} {} {} {width} {height} ", x.wrapping_add(moved.0), layout::height(*y, moved.1)), url);
+        }
+        Item::Form { post, url } => add_line(lines, &format!("m {} ", *post as u8), url),
+        Item::Field { field, form, element, x, y, name, value, label } => {
+            let marks = field.checked as u8 + field.disabled as u8 * 2;
+            let (kind, width, height) = (field.kind as char, field.width, field.height);
+            add_line(lines, &format!("f {kind} {marks} {form} {element} {} {} {width} {height}", x.wrapping_add(moved.0), layout::height(*y, moved.1)), b"");
+            add_line(lines, "N ", name);
+            add_line(lines, "V ", value);
+            add_line(lines, "P ", label);
+        }
+        Item::Choice { chosen, value, label } => {
+            add_line(lines, &format!("o {} ", *chosen as u8), value);
+            add_line(lines, "P ", label);
+        }
+    }
+}
+
+#[unconfined]
+fn add_line(lines: &mut Vec<u8>, start: &str, rest: &[u8]) {
+    lines.extend_from_slice(start.as_bytes());
+    lines.extend_from_slice(rest);
+    lines.push(b'\n');
+}
+
+#[unconfined]
+fn file(path: &[u8]) -> u8 {
+    let Ok(path) = String::from_utf8(path.to_vec()) else {
+        return fail(1, "no se pudo leer el archivo");
+    };
+    match fs::read(path) {
+        Ok(html) => show(&html),
+        Err(_) => fail(1, "no se pudo leer el archivo"),
+    }
+}
+
+#[unconfined]
+fn show(html: &[u8]) -> u8 {
+    let mut shown = text::visible_text(&tree::build(&tokens::tokenize(chars::decode(html).as_bytes())));
+    if shown.len() > 0 {
+        shown.push(b'\n');
+    }
+    write(&shown)
+}
+
+#[unconfined]
+fn write(bytes: &[u8]) -> u8 {
+    match io::write_all(1, bytes) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}
+
+#[unconfined]
+fn fail(status: u8, message: &str) -> u8 {
+    eprintln!("tutufind: {message}");
+    status
+}

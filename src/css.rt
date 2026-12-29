@@ -1,0 +1,939 @@
+//! Reads style sheets: their rules, and which elements each one is for.
+//!
+//! What isn't understood is left out, as browsers do. A page writes its sheets, so nothing in them can make this fail or
+//! take forever: `WORK` limits how much is compared.
+
+use crate::tokens::attribute;
+use crate::tree::Document;
+use crate::value::{Scale, after, at, blanks, cut, is_blank, is_in, length, number, pixels, scan};
+
+/// The window that a page is for.
+#[derive(Clone, Copy)]
+pub struct View {
+    /// The width of the text of a page that chooses none.
+    pub column: usize,
+    pub width: usize,
+    pub height: usize,
+    /// Whether the page's own style is used.
+    pub styled: bool,
+    pub dark: bool,
+}
+
+/// `name` and `value` are where they start and end in the sheet's text.
+#[derive(Clone, Copy)]
+pub struct Declaration {
+    pub name: (usize, usize),
+    pub value: (usize, usize),
+    pub important: bool,
+}
+
+/// `parts` and `declarations` are the first index and the one after the last.
+#[derive(Clone, Copy)]
+struct Selector {
+    parts: (usize, usize),
+    declarations: (usize, usize),
+    weight: usize,
+}
+
+/// What a selector asks of one element, and how that one relates to the part before: ` `, `>`, `+` or `~`.
+#[derive(Clone, Copy)]
+struct Part {
+    checks: (usize, usize),
+    joint: u8,
+}
+
+/// Of the checks in a row with the same `group` above 0, as in `:is(a, b)`, one is enough.
+#[derive(Clone, Copy)]
+struct Check {
+    test: Test,
+    negated: bool,
+    group: usize,
+}
+
+#[derive(Clone, Copy)]
+enum Test {
+    Any,
+    Never,
+    /// A tag, a class or an `id`, as `hash` leaves them.
+    Name { hash: u64 },
+    Attribute { name: (usize, usize), how: u8, value: (usize, usize) },
+    /// Whether the element's place among its siblings, from the last one if `last`, is `step * n + first` for some `n`.
+    Nth { step: i64, first: i64, last: bool },
+    Root,
+    Link,
+}
+
+#[derive(Drop)]
+pub struct Sheet {
+    /// The sheets in turn, with no comments.
+    pub text: Vec<u8>,
+    pub declarations: Vec<Declaration>,
+    selectors: Vec<Selector>,
+    parts: Vec<Part>,
+    checks: Vec<Check>,
+    /// The selectors whose last part asks for a name, by its hash, and the ones that ask for none.
+    named: Vec<Vec<usize>>,
+    others: Vec<usize>,
+    groups: usize,
+}
+
+const BUCKETS: usize = 1024;
+/// How many times one page may have a part of a selector compared with an element, or a declaration applied.
+pub const WORK: usize = 20_000_000;
+
+/// An element's place in the tree. `parent` and `before`, its last sibling, are 0 if it has none.
+#[derive(Clone, Copy)]
+pub struct Kin {
+    pub parent: usize,
+    before: usize,
+    place: usize,
+    places: usize,
+    names: (usize, usize),
+}
+
+#[derive(Drop)]
+pub struct Family {
+    pub kin: Vec<Kin>,
+    names: Vec<u64>,
+    /// The elements that `:root` and `body` are.
+    pub root: usize,
+    pub body: usize,
+}
+
+// ---- Reading
+
+#[total]
+pub fn sheet() -> Sheet {
+    let mut named = Vec::new();
+    for _ in 0..BUCKETS {
+        named.push(Vec::new());
+    }
+    Sheet {
+        text: Vec::new(),
+        declarations: Vec::new(),
+        selectors: Vec::new(),
+        parts: Vec::new(),
+        checks: Vec::new(),
+        named,
+        others: Vec::new(),
+        groups: 0,
+    }
+}
+
+/// Adds the rules of a style sheet. Those inside a `@media` that fits, a `@supports` or a `@layer` count as if they were
+/// outside.
+#[total]
+pub fn add(sheet: &mut Sheet, css: &[u8], view: View) {
+    let mut i = sheet.text.len();
+    append(&mut sheet.text, css);
+    let stop = sheet.text.len();
+    for _ in i..stop {
+        i = blanks(&sheet.text, i, stop);
+        if i >= stop {
+            return;
+        }
+        let open = scan(&sheet.text, i, stop, b"{};");
+        if at(&sheet.text, open) != b'{' {
+            i = open.saturating_add(1);
+        } else if at(&sheet.text, i) == b'@' {
+            i = if enters(cut(&sheet.text, i, open), view) { open.saturating_add(1) } else { block_end(&sheet.text, open, stop) };
+        } else {
+            let end = block_end(&sheet.text, open, stop);
+            let first = sheet.declarations.len();
+            declare(sheet, open.saturating_add(1), end.saturating_sub(1));
+            let declarations = (first, sheet.declarations.len());
+            for _ in i..open {
+                let comma = scan(&sheet.text, i, open, b",");
+                select(sheet, i, comma, declarations);
+                i = comma.saturating_add(1);
+                if i > open {
+                    break;
+                }
+            }
+            i = end;
+        }
+    }
+}
+
+/// Copies a sheet without its comments.
+#[total]
+fn append(text: &mut Vec<u8>, css: &[u8]) {
+    let mut inside = false;
+    let mut last = 0;
+    for &byte in css {
+        if inside {
+            inside = !(last == b'*' && byte == b'/');
+            last = if inside { byte } else { b' ' };
+        } else if last == b'/' && byte == b'*' {
+            text.pop();
+            text.push(b' ');
+            inside = true;
+            last = 0;
+        } else {
+            text.push(byte);
+            last = byte;
+        }
+    }
+    text.push(b'\n');
+}
+
+/// The index after the `}` that goes with the `{` at `open`.
+#[total]
+fn block_end(text: &[u8], open: usize, stop: usize) -> usize {
+    let mut depth: usize = 0;
+    let mut i = open;
+    for _ in open..stop {
+        i = scan(text, i, stop, b"{}");
+        if i >= stop {
+            return stop;
+        }
+        if at(text, i) == b'{' {
+            depth = depth.saturating_add(1);
+        } else {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return i.saturating_add(1);
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    stop
+}
+
+/// Adds the declarations of a rule, or of a `style`, and puts them in lowercase. A rule inside the rule is skipped.
+#[total]
+pub fn declare(sheet: &mut Sheet, from: usize, to: usize) {
+    for i in from..to {
+        if i < sheet.text.len() {
+            sheet.text[i] = sheet.text[i].to_ascii_lowercase();
+        }
+    }
+    let mut i = from;
+    for _ in from..to {
+        i = blanks(&sheet.text, i, to);
+        if i >= to {
+            return;
+        }
+        let mut end = scan(&sheet.text, i, to, b";{}");
+        if end < to && at(&sheet.text, end) == b'{' {
+            i = block_end(&sheet.text, end, to);
+            continue;
+        }
+        let next = end.saturating_add(1);
+        let colon = scan(&sheet.text, i, end, b":");
+        let mark = scan(&sheet.text, colon, end, b"!");
+        let important = mark < end && at(&sheet.text, end.saturating_sub(1)) != b'!';
+        if important {
+            end = mark;
+        }
+        if colon < end {
+            let name = trimmed(&sheet.text, i, colon);
+            let value = trimmed(&sheet.text, colon.saturating_add(1), end);
+            sheet.declarations.push(Declaration { name, value, important });
+        }
+        i = next;
+    }
+}
+
+#[total]
+fn trimmed(text: &[u8], from: usize, to: usize) -> (usize, usize) {
+    let from = blanks(text, from, to);
+    let mut end = to;
+    for _ in from..to {
+        if end <= from || !is_blank(at(text, end.saturating_sub(1))) {
+            break;
+        }
+        end = end.saturating_sub(1);
+    }
+    (from, end)
+}
+
+/// Whether the rules inside an at-rule count.
+#[total]
+fn enters(rule: &[u8], view: View) -> bool {
+    let media = after(rule, 0, b"@media");
+    if media > 0 {
+        return fits_media(cut(rule, media, rule.len()), view);
+    }
+    let supports = after(rule, 0, b"@supports");
+    if supports > 0 {
+        let start = blanks(rule, supports, rule.len());
+        return after(rule, start, b"not") == start;
+    }
+    after(rule, 0, b"@layer") > 0
+}
+
+// ---- Media
+
+#[total]
+pub fn fits_media(query: &[u8], view: View) -> bool {
+    let mut i = 0;
+    for _ in 0..query.len() {
+        let comma = scan(query, i, query.len(), b",");
+        if fits_query(cut(query, i, comma), view) {
+            return true;
+        }
+        i = comma.saturating_add(1);
+        if i > query.len() {
+            return false;
+        }
+    }
+    true
+}
+
+#[total]
+fn fits_query(query: &[u8], view: View) -> bool {
+    let mut good = true;
+    let mut negated = false;
+    let mut i = 0;
+    for _ in 0..query.len() {
+        i = blanks(query, i, query.len());
+        if i >= query.len() {
+            break;
+        }
+        if at(query, i) == b'(' {
+            let end = scan(query, i.saturating_add(1), query.len(), b")");
+            good = good && fits_feature(cut(query, i.saturating_add(1), end), view);
+            i = end.saturating_add(1);
+            continue;
+        }
+        let end = scan(query, i.saturating_add(1), query.len(), b" \t\r\n");
+        match cut(query, i, end) {
+            b"not" => negated = true,
+            b"or" if good => break,
+            b"or" => good = true,
+            b"only" | b"and" | b"screen" | b"all" => {}
+            _ => good = false,
+        }
+        i = end;
+    }
+    good != negated
+}
+
+#[total]
+fn fits_feature(feature: &[u8], view: View) -> bool {
+    let colon = scan(feature, 0, feature.len(), b":");
+    let (from, to) = trimmed(feature, 0, colon);
+    let name = cut(feature, from, to);
+    if colon < feature.len() {
+        let (from, to) = trimmed(feature, colon.saturating_add(1), feature.len());
+        let value = cut(feature, from, to);
+        let asked = side(value, view);
+        return match name {
+            b"min-width" => asked <= view.width,
+            b"max-width" => asked >= view.width,
+            b"min-height" => asked <= view.height,
+            b"max-height" => asked >= view.height,
+            b"prefers-color-scheme" => (value == b"dark") == view.dark,
+            b"prefers-reduced-motion" => value == b"reduce",
+            b"hover" | b"any-hover" => value == b"hover",
+            b"pointer" | b"any-pointer" => value == b"fine",
+            b"orientation" => (value == b"landscape") == (view.width >= view.height),
+            _ => false,
+        };
+    }
+    // As in `400px <= width < 700px`.
+    let mut last = 0;
+    let mut sign = 0;
+    let mut i = 0;
+    for _ in 0..feature.len() {
+        let end = scan(feature, i, feature.len(), b"<>=");
+        let (from, to) = trimmed(feature, i, end);
+        let value = side(cut(feature, from, to), view);
+        let good = match sign {
+            b'<' => last < value,
+            b'>' => last > value,
+            b'{' => last <= value,
+            b'}' => last >= value,
+            _ => true,
+        };
+        if !good {
+            return false;
+        }
+        if end >= feature.len() {
+            break;
+        }
+        sign = at(feature, end);
+        i = end.saturating_add(1);
+        if at(feature, i) == b'=' {
+            sign = if sign == b'<' { b'{' } else { b'}' };
+            i = i.saturating_add(1);
+        }
+        last = value;
+    }
+    sign != 0 || is_in(at(name, 0), b"chp") || name == b"width"
+}
+
+/// A side of the window, or a length, in pixels.
+#[total]
+fn side(text: &[u8], view: View) -> usize {
+    match text {
+        b"width" => view.width,
+        b"height" => view.height,
+        _ => match length(text, Scale { em: 16, rem: 16, width: view.width, height: view.height }) {
+            Some(length) => pixels(length, view.width),
+            None => 0,
+        },
+    }
+}
+
+// ---- Selectors
+
+/// Adds a selector, unless it asks for what TutuFind doesn't know, or for what never happens, as `:hover`.
+#[total]
+fn select(sheet: &mut Sheet, from: usize, to: usize, declarations: (usize, usize)) {
+    let (from, to) = trimmed(&sheet.text, from, to);
+    let first = sheet.parts.len();
+    let mut start = sheet.checks.len();
+    let mut joint = b' ';
+    let mut weight: usize = 0;
+    // Inside `:not(`, `:is(` or `:where(`, and whether a comma came since the last check there.
+    let mut inside = 0;
+    let mut fresh = true;
+    let mut i = from;
+    for _ in from..to {
+        if inside != 0 {
+            i = blanks(&sheet.text, i, to);
+        }
+        if i >= to {
+            break;
+        }
+        let byte = at(&sheet.text, i);
+        if inside != 0 && (byte == b')' || byte == b',') {
+            inside = if byte == b')' { 0 } else { inside };
+            fresh = true;
+            i = i.saturating_add(1);
+            continue;
+        }
+        if inside == 0 && (is_blank(byte) || is_in(byte, b">+~")) {
+            i = blanks(&sheet.text, i, to);
+            let next = at(&sheet.text, i);
+            let end = sheet.checks.len();
+            sheet.parts.push(Part { checks: (start, end), joint });
+            start = end;
+            joint = b' ';
+            if is_in(next, b">+~") {
+                joint = next;
+                i = blanks(&sheet.text, i.saturating_add(1), to);
+            }
+            continue;
+        }
+        let list = lists(&sheet.text, i);
+        if let Some((kind, next)) = list {
+            if inside != 0 {
+                return;
+            }
+            inside = kind;
+            sheet.groups = sheet.groups.saturating_add(1);
+            i = next;
+            continue;
+        }
+        let Some((test, weighs, next)) = simple(&sheet.text, i, to) else {
+            return;
+        };
+        if !fresh || next <= i {
+            return;
+        }
+        fresh = inside == 0;
+        if let Test::Never = test {
+            if inside == 0 {
+                return;
+            }
+        }
+        if inside != b'w' {
+            weight = weight.saturating_add(weighs);
+        }
+        let group = if inside == 0 || inside == b'n' { 0 } else { sheet.groups };
+        sheet.checks.push(Check { test, negated: inside == b'n', group });
+        i = next;
+    }
+    let end = sheet.checks.len();
+    if inside != 0 || start == end {
+        return;
+    }
+    sheet.parts.push(Part { checks: (start, end), joint });
+    let index = sheet.selectors.len();
+    sheet.selectors.push(Selector { parts: (first, sheet.parts.len()), declarations, weight });
+    let mut key = None;
+    let mut best = 0;
+    for k in start..end {
+        if k < sheet.checks.len() {
+            let check = sheet.checks[k];
+            if let Test::Name { hash } = check.test {
+                // The low bits say if it is an `id`, a class or a tag, from the rarest to the most common.
+                let rank = 4 - (hash % 4) as usize;
+                if check.group == 0 && !check.negated && rank > best {
+                    best = rank;
+                    key = Some(hash);
+                }
+            }
+        }
+    }
+    match key {
+        Some(hash) => {
+            let bucket = bucket(hash);
+            if bucket < sheet.named.len() {
+                sheet.named[bucket].push(index);
+            }
+        }
+        None => sheet.others.push(index),
+    }
+}
+
+#[total]
+fn bucket(hash: u64) -> usize {
+    (hash / 4 % BUCKETS as u64) as usize
+}
+
+/// Whether what starts at `i` takes a list of selectors, and where that starts.
+#[total]
+fn lists(text: &[u8], i: usize) -> Option<(u8, usize)> {
+    for &(name, kind) in LISTS {
+        let end = after(text, i, name);
+        if end > i {
+            return Some((kind, end));
+        }
+    }
+    None
+}
+
+const LISTS: &[(&[u8], u8)] =
+    &[(b":not(", b'n'), (b":is(", b'i'), (b":where(", b'w'), (b":matches(", b'i'), (b":-webkit-any(", b'i')];
+
+const ID: u64 = 0;
+const CLASS: u64 = 1;
+pub const TAG: u64 = 2;
+/// What a class, or what is like one, weighs. An `id` weighs more than all of them, and a tag 1.
+const WEIGHT: usize = 1000;
+
+/// Reads one check, and returns it, its weight and the index after it.
+#[total]
+fn simple(text: &[u8], i: usize, to: usize) -> Option<(Test, usize, usize)> {
+    let next = i.saturating_add(1);
+    match at(text, i) {
+        b'*' => Some((Test::Any, 0, next)),
+        b'#' => {
+            let (hash, end) = name(text, next, to, ID);
+            Some((Test::Name { hash }, WEIGHT * WEIGHT, end))
+        }
+        b'.' => {
+            let (hash, end) = name(text, next, to, CLASS);
+            Some((Test::Name { hash }, WEIGHT, end))
+        }
+        b'[' => {
+            let close = scan(text, next, to, b"]");
+            let equals = scan(text, next, close, b"=");
+            let before = at(text, equals.saturating_sub(1));
+            let how = if equals < close && is_in(before, b"~|^$*") { before } else { b'=' };
+            let end = if how == b'=' { equals } else { equals.saturating_sub(1) };
+            let name = trimmed(text, next, end);
+            if equals >= close {
+                return Some((Test::Attribute { name, how: 0, value: (0, 0) }, WEIGHT, close.saturating_add(1)));
+            }
+            let (from, mut stop) = trimmed(text, equals.saturating_add(1), close);
+            let quote = at(text, from);
+            if quote == b'"' || quote == b'\'' {
+                let from = from.saturating_add(1);
+                for k in from..stop {
+                    if at(text, k) == quote {
+                        stop = k;
+                        break;
+                    }
+                }
+                return Some((Test::Attribute { name, how, value: (from, stop) }, WEIGHT, close.saturating_add(1)));
+            }
+            Some((Test::Attribute { name, how, value: (from, stop) }, WEIGHT, close.saturating_add(1)))
+        }
+        b':' => pseudo(text, next, to),
+        byte if byte.is_ascii_alphabetic() => {
+            let (hash, end) = name(text, i, to, TAG);
+            Some((Test::Name { hash }, 1, end))
+        }
+        _ => None,
+    }
+}
+
+#[total]
+fn pseudo(text: &[u8], start: usize, to: usize) -> Option<(Test, usize, usize)> {
+    let mut end = start;
+    for _ in start..to {
+        let byte = at(text, end);
+        if end >= to || !(byte.is_ascii_alphanumeric() || byte == b'-') {
+            break;
+        }
+        end = end.saturating_add(1);
+    }
+    let name = cut(text, start, end);
+    let mut inner: &[u8] = b"";
+    if end < to && at(text, end) == b'(' {
+        let close = scan(text, end.saturating_add(1), to, b")");
+        inner = cut(text, end.saturating_add(1), close);
+        end = close.saturating_add(1);
+    }
+    let test = match name {
+        b"root" => Test::Root,
+        b"link" | b"any-link" => Test::Link,
+        b"first-child" => Test::Nth { step: 0, first: 1, last: false },
+        b"last-child" => Test::Nth { step: 0, first: 1, last: true },
+        b"nth-child" | b"nth-last-child" => {
+            let (step, first) = nth(inner)?;
+            Test::Nth { step, first, last: name == b"nth-last-child" }
+        }
+        b"hover" | b"focus" | b"active" | b"visited" | b"focus-within" | b"focus-visible" | b"target" => Test::Never,
+        _ => return None,
+    };
+    Some((test, WEIGHT, end))
+}
+
+/// Reads `2n+1`, `odd` and the like, as `(2, 1)`.
+#[total]
+fn nth(text: &[u8]) -> Option<(i64, i64)> {
+    let mut plain = Vec::new();
+    for &byte in text {
+        if !is_blank(byte) {
+            plain.push(byte);
+        }
+    }
+    match plain.as_slice() {
+        b"odd" => return Some((2, 1)),
+        b"even" => return Some((2, 0)),
+        _ => {}
+    }
+    let (value, mut i) = match number(&plain, 0) {
+        Some(found) => found,
+        None if at(&plain, 0) == b'-' => (-1000, 1),
+        None => (1000, if at(&plain, 0) == b'+' { 1 } else { 0 }),
+    };
+    let value = value / 1000;
+    if i >= plain.len() {
+        return Some((0, value));
+    }
+    if at(&plain, i) != b'n' {
+        return None;
+    }
+    i = i.saturating_add(1);
+    if i >= plain.len() {
+        return Some((value, 0));
+    }
+    let (first, end) = number(&plain, i)?;
+    if end < plain.len() { None } else { Some((value, first / 1000)) }
+}
+
+/// The hash of the name from `start` on, and the index after it. The two lowest bits are its kind.
+#[total]
+fn name(text: &[u8], start: usize, to: usize, kind: u64) -> (u64, usize) {
+    let mut hash = SEED;
+    let mut i = start;
+    for _ in start..to {
+        let mut byte = at(text, i);
+        if i >= to {
+            break;
+        }
+        if byte == b'\\' {
+            i = i.saturating_add(1);
+            byte = at(text, i);
+        } else if !(byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' || byte >= 128) {
+            break;
+        }
+        hash = mixed(hash, if kind == TAG { byte.to_ascii_lowercase() } else { byte });
+        i = i.saturating_add(1);
+    }
+    (ended(hash, kind), i)
+}
+
+const SEED: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// FNV-1a. Two names with one hash would only share their style.
+#[total]
+fn mixed(hash: u64, byte: u8) -> u64 {
+    (hash ^ byte as u64).wrapping_mul(0x100_0000_01b3)
+}
+
+#[total]
+fn ended(hash: u64, kind: u64) -> u64 {
+    (hash / 4).wrapping_mul(4).wrapping_add(kind)
+}
+
+#[total]
+pub fn hashed(bytes: &[u8], kind: u64) -> u64 {
+    let mut hash = SEED;
+    for &byte in bytes {
+        hash = mixed(hash, byte);
+    }
+    ended(hash, kind)
+}
+
+// ---- The elements
+
+/// Finds each element's place and names. A page may leave out `<html>` and `<body>`, and then the tree's root, which has
+/// no name, is them.
+#[total]
+pub fn family(doc: &Document) -> Family {
+    let nobody = Kin { parent: 0, before: 0, place: 0, places: 0, names: (0, 0) };
+    let mut kin = Vec::new();
+    let mut html = 0;
+    let mut body = 0;
+    for i in 0..doc.len() {
+        kin.push(nobody);
+        match doc.node(i).name.as_slice() {
+            b"html" if html == 0 => html = i,
+            b"body" if body == 0 => body = i,
+            _ => {}
+        }
+    }
+    let mut names = Vec::new();
+    for i in 0..doc.len() {
+        let node = doc.node(i);
+        let mut before = 0;
+        let mut place: usize = 0;
+        for &child in &node.children {
+            if child < doc.len() && child < kin.len() && doc.node(child).name.len() > 0 {
+                place = place.saturating_add(1);
+                kin[child] = Kin { parent: i, before, place, ..nobody };
+                before = child;
+            }
+        }
+        for &child in &node.children {
+            if child < kin.len() {
+                kin[child].places = place;
+            }
+        }
+        let first = names.len();
+        if node.name.len() > 0 {
+            names.push(hashed(&node.name, TAG));
+        }
+        if i == html {
+            names.push(hashed(b"html", TAG));
+        }
+        if i == body || (body == 0 && i == html) {
+            names.push(hashed(b"body", TAG));
+        }
+        if node.attributes.len() > 0 {
+            if let Some(id) = attribute(&node.attributes, b"id") {
+                names.push(hashed(&id, ID));
+            }
+            let classes = attribute(&node.attributes, b"class").unwrap_or(Vec::new());
+            let mut from = 0;
+            for _ in 0..classes.len() {
+                from = blanks(&classes, from, classes.len());
+                if from >= classes.len() {
+                    break;
+                }
+                let mut to = from;
+                for k in from..classes.len() {
+                    if is_blank(at(&classes, k)) {
+                        break;
+                    }
+                    to = k.saturating_add(1);
+                }
+                names.push(hashed(cut(&classes, from, to), CLASS));
+                from = to;
+            }
+        }
+        if i < kin.len() {
+            kin[i].names = (first, names.len());
+        }
+    }
+    Family { kin, names, root: html, body: if body == 0 { html } else { body } }
+}
+
+#[total]
+fn kin(family: &Family, i: usize) -> Kin {
+    if i < family.kin.len() { family.kin[i] } else { Kin { parent: 0, before: 0, place: 0, places: 0, names: (0, 0) } }
+}
+
+/// The selectors that fit an element, as pairs of their weight and the declarations that they bring, the last to count
+/// at the end.
+#[total]
+pub fn matches(
+    sheet: &Sheet,
+    doc: &Document,
+    family: &Family,
+    element: usize,
+    work: &mut usize,
+) -> Vec<(usize, usize, usize, usize)> {
+    let mut found = Vec::new();
+    let (first, last) = kin(family, element).names;
+    for i in first..last {
+        if i < family.names.len() {
+            let bucket = bucket(family.names[i]);
+            if bucket < sheet.named.len() {
+                for &index in &sheet.named[bucket] {
+                    if *work >= WORK {
+                        break;
+                    }
+                    try_one(sheet, doc, family, element, index, work, &mut found);
+                }
+            }
+        }
+    }
+    for &index in &sheet.others {
+        try_one(sheet, doc, family, element, index, work, &mut found);
+    }
+    found.sort();
+    found
+}
+
+#[total]
+fn try_one(
+    sheet: &Sheet,
+    doc: &Document,
+    family: &Family,
+    element: usize,
+    index: usize,
+    work: &mut usize,
+    found: &mut Vec<(usize, usize, usize, usize)>,
+) {
+    if index < sheet.selectors.len() && fits(sheet, doc, family, element, index, work) {
+        let selector = sheet.selectors[index];
+        found.push((selector.weight, index, selector.declarations.0, selector.declarations.1));
+    }
+}
+
+/// Whether an element fits a selector, from its last part back to the first. Where a part fits some element above but
+/// what comes before it doesn't, one further up may still do.
+#[total]
+fn fits(sheet: &Sheet, doc: &Document, family: &Family, element: usize, index: usize, work: &mut usize) -> bool {
+    if index >= sheet.selectors.len() {
+        return false;
+    }
+    let (first, last) = sheet.selectors[index].parts;
+    let mut k = last.saturating_sub(1);
+    let mut here = element;
+    let mut above = None;
+    let mut aside = None;
+    if !fits_part(sheet, doc, family, element, k, work) {
+        return false;
+    }
+    for _ in 0..100_000 {
+        if k <= first || k >= sheet.parts.len() {
+            return true;
+        }
+        let joint = sheet.parts[k].joint;
+        let from = kin(family, here);
+        let next = if joint == b' ' || joint == b'>' { from.parent } else { from.before };
+        let is_there = next > 0 || ((joint == b' ' || joint == b'>') && here > 0);
+        let good = is_there && fits_part(sheet, doc, family, next, k.saturating_sub(1), work);
+        if is_there && joint == b' ' {
+            above = Some((k, next));
+        }
+        if is_there && joint == b'~' {
+            aside = Some((k, next));
+        }
+        if good {
+            k = k.saturating_sub(1);
+            here = next;
+            if joint == b' ' {
+                aside = None;
+            }
+            continue;
+        }
+        let again = if aside.is_some() { aside } else { above };
+        let Some((part, place)) = again else {
+            return false;
+        };
+        if aside.is_some() {
+            aside = None;
+        } else {
+            above = None;
+        }
+        k = part;
+        here = place;
+    }
+    false
+}
+
+#[total]
+fn fits_part(sheet: &Sheet, doc: &Document, family: &Family, element: usize, part: usize, work: &mut usize) -> bool {
+    if part >= sheet.parts.len() || element >= doc.len() || *work >= WORK {
+        return false;
+    }
+    *work = work.saturating_add(1);
+    let (first, last) = sheet.parts[part].checks;
+    let mut group = 0;
+    let mut any = true;
+    for i in first..last {
+        if i < sheet.checks.len() {
+            let check = sheet.checks[i];
+            if check.group != group || check.group == 0 {
+                if !any {
+                    return false;
+                }
+                any = false;
+                group = check.group;
+            }
+            any = any || holds(sheet, doc, family, element, check.test) != check.negated;
+        }
+    }
+    any
+}
+
+#[total]
+fn holds(sheet: &Sheet, doc: &Document, family: &Family, element: usize, test: Test) -> bool {
+    if element >= doc.len() {
+        return false;
+    }
+    let kin = kin(family, element);
+    match test {
+        Test::Any => true,
+        Test::Never => false,
+        Test::Root => element == family.root,
+        Test::Link => {
+            let node = doc.node(element);
+            node.name == b"a" && attribute(&node.attributes, b"href").is_some()
+        }
+        Test::Name { hash } => {
+            let (first, last) = kin.names;
+            for i in first..last {
+                if i < family.names.len() && family.names[i] == hash {
+                    return true;
+                }
+            }
+            false
+        }
+        Test::Attribute { name, how, value } => {
+            let Some(has) = attribute(&doc.node(element).attributes, cut(&sheet.text, name.0, name.1)) else {
+                return false;
+            };
+            how == 0 || compares(&has, how, cut(&sheet.text, value.0, value.1))
+        }
+        Test::Nth { step, first, last } => {
+            let place = if last { kin.places.saturating_sub(kin.place).saturating_add(1) } else { kin.place };
+            let away = (place.min(1_000_000_000) as i64).saturating_sub(first);
+            if step == 0 {
+                return away == 0;
+            }
+            let (away, step) = if step < 0 { (crate::value::negative(away), crate::value::negative(step)) } else { (away, step) };
+            away >= 0 && step > 0 && away % step == 0
+        }
+    }
+}
+
+#[total]
+fn compares(has: &[u8], how: u8, wanted: &[u8]) -> bool {
+    let (long, short) = (has.len(), wanted.len());
+    if how == b'=' {
+        return has == wanted;
+    }
+    if short == 0 || short > long {
+        return false;
+    }
+    let end = long.saturating_sub(short);
+    match how {
+        b'^' => cut(has, 0, short) == wanted,
+        b'$' => cut(has, end, long) == wanted,
+        b'|' => cut(has, 0, short) == wanted && (short == long || at(has, short) == b'-'),
+        _ => {
+            for i in 0..end.saturating_add(1) {
+                let to = i.saturating_add(short);
+                if cut(has, i, to) == wanted {
+                    let alone = (i == 0 || is_blank(at(has, i.saturating_sub(1)))) && (to == long || is_blank(at(has, to)));
+                    if how == b'*' || alone {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+    }
+}

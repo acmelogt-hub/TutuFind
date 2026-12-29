@@ -1,0 +1,33 @@
+-- The answers of each source file, and the default tactic's rule sets.
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.texto.crate.proofs.Address use all_plain-push, url-push
+from Rattle.texto.crate.proofs.Layout use
+    all_shown-push, all_sound-push, none-visiting, visiting-push, visiting-take
+from Rattle.texto.crate.proofs.Tree use within-take
+from Rattle.texto.crate.proofs.Tokens use all_good-push, all_name-push, letter-lower, name-lower
+-- The rule set for the functions whose names start with `text-`, made in proofs/Text.antt. The compiler looks
+-- for it here.
+pub from Rattle.texto.crate.proofs.Text use text-default_tactic
+
+-- Lemmas on the specs of `tokens` and `address`, with no goal of their own.
+pub mod Tokens
+pub mod Address
+pub mod Layout
+-- The goals of each source file that the default tactic leaves.
+pub mod Tree
+pub mod Text
+
+-- The functions of `main` get `auto` alone.
+pub ruleset default_tactic = (auto)
+
+-- For the functions whose names start with `tokens-`.
+pub ruleset tokens-default_tactic = (auto, all_name-push, all_good-push, name-lower, letter-lower)
+
+pub ruleset tree-default_tactic = (auto, within-take)
+
+pub ruleset address-default_tactic = (auto, all_plain-push, url-push)
+
+pub ruleset layout-default_tactic = (auto, all_shown-push, all_sound-push, none-visiting, visiting-push, visiting-take)
